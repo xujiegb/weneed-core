@@ -1440,6 +1440,26 @@ mod windows_routes {
         start: usize,
         end: usize,
     ) -> io::Result<&'a T> {
+        let addr = ptr.addr();
+        let header_in_bounds = !ptr.is_null() && in_buf(addr, size_of::<u32>(), start, end);
+        let record_length = if header_in_bounds {
+            // SAFETY: The first four initialized bytes of this Win32 record are in the live buffer.
+            Some(unsafe { ptr.cast::<u32>().read_unaligned() })
+        } else {
+            None
+        };
+        eprintln!(
+            "WIN32_ADAPTER_DEBUG type={} offset={:?} buffer_bytes={} size={} align={} remainder={} null={} in_bounds={} length={:?}",
+            std::any::type_name::<T>(),
+            addr.checked_sub(start),
+            end - start,
+            size_of::<T>(),
+            align_of::<T>(),
+            addr % align_of::<T>(),
+            ptr.is_null(),
+            in_buf(addr, size_of::<T>(), start, end),
+            record_length,
+        );
         if ptr.is_null()
             || !ptr.is_aligned()
             || !in_buf(ptr.addr(), size_of::<T>(), start, end)
@@ -1497,6 +1517,11 @@ mod windows_routes {
                     &raw mut actual,
                 )
             };
+            eprintln!(
+                "WIN32_ADAPTER_DEBUG api_code={code} requested={bytes} actual={actual} allocated={} base_remainder={}",
+                size_of_val(storage.as_slice()),
+                storage.as_ptr().addr() % align_of::<IP_ADAPTER_ADDRESSES_LH>(),
+            );
             if code == ERROR_BUFFER_OVERFLOW {
                 bytes = actual;
                 continue;
@@ -1597,6 +1622,19 @@ mod windows_routes {
 
     fn collect_windows_interfaces(
     ) -> io::Result<(Vec<HostInterfaceRouteInfo>, BTreeMap<u64, AdapterMeta>)> {
+        eprintln!(
+            "WIN32_ADAPTER_DEBUG pointer_bits={} adapter_size={} adapter_align={} adapter_next_offset={} adapter_unicast_offset={} unicast_size={} unicast_align={} unicast_next_offset={} unicast_address_offset={} unicast_prefix_offset={}",
+            usize::BITS,
+            size_of::<IP_ADAPTER_ADDRESSES_LH>(),
+            align_of::<IP_ADAPTER_ADDRESSES_LH>(),
+            std::mem::offset_of!(IP_ADAPTER_ADDRESSES_LH, Next),
+            std::mem::offset_of!(IP_ADAPTER_ADDRESSES_LH, FirstUnicastAddress),
+            size_of::<IP_ADAPTER_UNICAST_ADDRESS_LH>(),
+            align_of::<IP_ADAPTER_UNICAST_ADDRESS_LH>(),
+            std::mem::offset_of!(IP_ADAPTER_UNICAST_ADDRESS_LH, Next),
+            std::mem::offset_of!(IP_ADAPTER_UNICAST_ADDRESS_LH, Address),
+            std::mem::offset_of!(IP_ADAPTER_UNICAST_ADDRESS_LH, OnLinkPrefixLength),
+        );
         let flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_ALL_INTERFACES;
         let storage = fetch_adapters_buffer(flags)?;
         let mut interfaces = Vec::new();
