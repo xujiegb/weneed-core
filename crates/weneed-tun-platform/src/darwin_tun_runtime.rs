@@ -1143,7 +1143,7 @@ mod tests {
         let plan = parse_native_config_json_for_platform(
             &cfg.to_string(),
             None,
-            TunHostPlatform::Darwin,
+            TunHostPlatform::MacOs,
         )
         .expect("valid Darwin multi-TUN config");
         let prep = prepare_darwin_tun_core_parts(
