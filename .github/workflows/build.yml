@@ -175,6 +175,8 @@ jobs:
             apt-get install -y --no-install-recommends \
               "gcc-$TRIPLE" "g++-$TRIPLE" "binutils-$TRIPLE" "libc6-dev-$ARCH-cross"
           fi
+          apt-get install -y --no-install-recommends bindgen libclang-dev
+          bindgen --version
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -190,6 +192,7 @@ jobs:
             key=${TARGET//-/_}
             export "CC_$key=$TRIPLE-gcc" "CXX_$key=$TRIPLE-g++" "AR_$key=$TRIPLE-ar"
             export "CARGO_TARGET_${key^^}_LINKER=$TRIPLE-gcc"
+            export "BINDGEN_EXTRA_CLANG_ARGS_$key=--target=$TARGET -isystem /usr/$TRIPLE/include"
             export CMAKE_TOOLCHAIN_FILE=/tmp/cross.cmake
             cat > "$CMAKE_TOOLCHAIN_FILE" <<CMAKE
           set(CMAKE_SYSTEM_NAME Linux)
@@ -281,6 +284,11 @@ jobs:
             build-base cmake ninja clang clang-dev llvm pkgconf perl python3 binutils linux-headers
           test "$(apk --print-arch)" = "$ARCH"
           test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
+          if ! apk add --no-cache rust-bindgen; then
+            cargo install --locked --version 0.73.2 bindgen-cli
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          bindgen --version
           # Alpine ships its own host target and standard library, including s390x.
           host=$(rustc -vV | sed -n 's/^host: //p')
           if [ "$EMULATED" = false ]; then
@@ -344,6 +352,11 @@ jobs:
             fetch -qo /tmp/rustup.sh https://sh.rustup.rs
             sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION"
             . "$HOME/.cargo/env"
+            if ! pkg install -y rust-bindgen-cli; then
+              pkg install -y llvm
+              cargo install --locked --version 0.73.2 bindgen-cli
+            fi
+            bindgen --version
             host=$(rustc -vV | sed -n 's/^host: //p')
             build_std=false
             if rustup target list | awk '{print $1}' | grep -qx "$TARGET"; then
@@ -387,6 +400,7 @@ jobs:
               upper=$(echo "$key" | tr '[:lower:]' '[:upper:]')
               export "CC_$key=$sdk/clang" "CXX_$key=$sdk/clang++" "AR_$key=/usr/bin/ar"
               export "CARGO_TARGET_${upper}_LINKER=$sdk/clang"
+              export "BINDGEN_EXTRA_CLANG_ARGS_$key=--target=$triple --sysroot=$sysroot $flags"
               export CMAKE_TOOLCHAIN_FILE="$sdk/cross.cmake"
               cat > "$CMAKE_TOOLCHAIN_FILE" <<CMAKE
             set(CMAKE_SYSTEM_NAME FreeBSD)
