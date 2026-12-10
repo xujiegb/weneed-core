@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Debug Linux gRPC listener rebind
+
+on:
+  push:
+    branches: ['debug/linux-grpc-rebind']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  gnu-x86_64:
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 120
+    steps:
+      - name: Install original build dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake ninja-build \
+            clang llvm pkg-config perl python3 binutils tar gzip bindgen libclang-dev
+          bindgen --version
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+      - name: Reproduce original parallel unit tests
+        shell: bash
+        run: |
+          rustc -vV
+          uname -a
+          cargo test --locked --workspace --lib --features weneed-runtime/production --target x86_64-unknown-linux-gnu
+          for attempt in 1 2 3 4 5 6; do
+            echo "gRPC parallel stress attempt $attempt"
+            cargo test --locked -p weneed-runtime --lib --features production --target x86_64-unknown-linux-gnu grpc_core_tests
+          done
+
+  musl-aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Reproduce original Alpine parallel unit tests
+        shell: bash
+        run: |
+          docker run --rm -i --platform linux/arm64 \
+            -v "$PWD:/src" -w /src \
+            -e RUST_VERSION -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR \
+            alpine:3.25 sh -se <<'BUILD'
+          apk add --no-cache "rust~$RUST_VERSION" "cargo~$RUST_VERSION" \
+            build-base cmake ninja clang clang-dev llvm pkgconf perl python3 binutils linux-headers tar
+          test "$(apk --print-arch)" = aarch64
+          test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
+          if ! apk add --no-cache rust-bindgen; then
+            cargo install --locked --version 0.73.2 bindgen-cli
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          bindgen --version
+          rustc -vV
+          uname -a
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo test --locked --workspace --lib --features weneed-runtime/production --target "$host"
+          for attempt in 1 2 3 4 5 6; do
+            echo "gRPC parallel stress attempt $attempt"
+            cargo test --locked -p weneed-runtime --lib --features production --target "$host" grpc_core_tests
+          done
+          BUILD
