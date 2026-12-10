@@ -590,9 +590,14 @@ async fn open_xudp_global_substream(
             gid: Some(gid),
         },
     );
+    let mut sub_ctx = state.ctx.clone();
+    sub_ctx.endpoint_context = sub_ctx
+        .endpoint_context
+        .map(|endpoint| endpoint.without_brutal_tcp());
+    
     let handle = spawn_xudp_global_task(XudpTaskArgs {
         key,
-        sub_ctx: state.ctx.clone(),
+        sub_ctx,
         udp_dispatcher,
         shared: Arc::clone(&shared),
         session_cancel,
