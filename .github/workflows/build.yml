@@ -281,7 +281,7 @@ jobs:
             -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR \
             "$image" sh -se <<'BUILD'
           apk add --no-cache "rust~$RUST_VERSION" "cargo~$RUST_VERSION" \
-            build-base cmake ninja clang clang-dev llvm pkgconf perl python3 binutils linux-headers
+            build-base cmake ninja clang clang-dev llvm pkgconf perl python3 binutils linux-headers tar
           test "$(apk --print-arch)" = "$ARCH"
           test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
           if ! apk add --no-cache rust-bindgen; then
@@ -343,7 +343,7 @@ jobs:
           release: '15.1'
           usesh: true
           sync: scp
-          mem: 8192
+          mem: 12288
           cpu: 3
           envs: RUST_VERSION CARGO_TERM_COLOR CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG FULL_TESTS TARGET CPU LAYOUT RELEASE MACHINE
           prepare: pkg install -y curl cmake ninja pkgconf python3 git perl5
