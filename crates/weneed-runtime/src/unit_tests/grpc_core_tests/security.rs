@@ -234,8 +234,7 @@ fn start_secure_client(value: &Value, listener: TcpListener, outer: Outer) -> Co
         builder.prepare()
     }
     .unwrap();
-    drop(listener);
-    prepared.start().unwrap()
+    start_reserved_with_debug(listener, || prepared.start())
 }
 
 fn values(
