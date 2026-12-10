@@ -614,7 +614,7 @@ pub(super) async fn resolve(
     let dial_extra = super::ServerDialExtra {
         bind_sources: plan.dial.bind_sources,
         local_ingress: Some(Arc::clone(local_registry)),
-        dynamic_quarantine: Some((Box::from(plan.tag.as_str()), scope_gen)),
+        dynamic_quarantine: Some((Box::from(plan.tag.as_ref()), scope_gen)),
         ..super::ServerDialExtra::default()
     };
     let ctx = ResolvedLinkAttemptCtx {
