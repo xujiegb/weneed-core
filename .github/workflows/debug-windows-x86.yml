@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Debug Windows x86 adapter records
+
+on:
+  push:
+    branches: ['debug/windows-x86']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  adapter-debug:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      RUST_BACKTRACE: '1'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+          targets: i686-pc-windows-msvc
+      - name: Reproduce original failure with diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc -vV
+          cargo test --locked -p weneed-network-source --lib --target i686-pc-windows-msvc windows_live_routing_snapshot_queries_cleanly -- --nocapture --test-threads=1
