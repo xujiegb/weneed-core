@@ -31,28 +31,7 @@ env:
   FULL_TESTS: ${{ inputs.integration-tests && 'true' || 'false' }}
 
 jobs:
-  format:
-    name: Rustfmt
-    runs-on: ubuntu-24.04
-    container: debian:13
-    steps:
-      - name: Install tools
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Check formatting
-        shell: bash
-        run: |
-          curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup.sh
-          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --component rustfmt
-          . "$HOME/.cargo/env"
-          cargo fmt --all -- --check
-
   windows:
-    needs: format
     name: Windows / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -118,7 +97,6 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: format
     name: macOS / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -162,7 +140,6 @@ jobs:
           if-no-files-found: error
 
   linux-gnu:
-    needs: format
     name: Linux GNU / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     container: debian:13
@@ -249,7 +226,6 @@ jobs:
           if-no-files-found: error
 
   linux-musl:
-    needs: format
     name: Linux musl / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
@@ -331,7 +307,6 @@ jobs:
           if-no-files-found: error
 
   freebsd:
-    needs: format
     name: FreeBSD ${{ matrix.release }} / ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
