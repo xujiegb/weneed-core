@@ -1633,8 +1633,6 @@ mod windows_routes {
                 // SAFETY: The record is within the live buffer, but Windows
                 // may return unaligned unicast records.
                 let item = unsafe { unicast.read_unaligned() };
-                let item =
-                    unsafe { checked_buf_ref::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }?;
                 if let Some(ip) = ip_from_socket_address(&item.Address, start, end) {
                     let keep = match ip {
                         IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast(),
