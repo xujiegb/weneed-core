@@ -534,7 +534,7 @@ impl PlatformNetwork {
             .as_ref()
             .map_or(&[], |c| c.excluded_ifnames.as_ref());
         #[cfg(target_os = "linux")]
-        let excluded = if excluded.is_empty() {
+        let excluded: &[Box<str>] = if excluded.is_empty() {
             self.linux_dial
                 .as_ref()
                 .map_or(&[], |l| l.excluded_ifnames.as_ref())
