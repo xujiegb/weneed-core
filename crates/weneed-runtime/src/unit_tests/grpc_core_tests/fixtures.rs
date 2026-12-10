@@ -79,8 +79,7 @@ pub(super) fn start_client(value: &Value, listener: TcpListener) -> CoreInstance
         .prepare()
         .unwrap();
     assert!(prepared.control().native_raw_socks_snapshot().is_none());
-    drop(listener);
-    prepared.start().unwrap()
+    start_reserved_with_debug(listener, || prepared.start())
 }
 
 pub(super) fn start_server(value: &Value, listener: TcpListener) -> CoreInstance {
@@ -89,8 +88,7 @@ pub(super) fn start_server(value: &Value, listener: TcpListener) -> CoreInstance
         .prepare()
         .unwrap();
     assert!(prepared.control().native_vless_server_snapshot().is_none());
-    drop(listener);
-    prepared.start().unwrap()
+    start_reserved_with_debug(listener, || prepared.start())
 }
 
 pub(super) struct Pair {
@@ -372,10 +370,33 @@ pub(super) fn finish_client(
     records
 }
 
+// Debug-only: keep the original drop-then-start sequence, but report failures.
+pub(super) fn start_reserved_with_debug<T, E: std::fmt::Debug>(
+    listener: TcpListener,
+    start: impl FnOnce() -> Result<T, E>,
+) -> T {
+    let address = listener.local_addr().unwrap();
+    #[cfg(target_os = "linux")]
+    let before_drop = rebind_kernel_snapshot(address);
+    drop(listener);
+    match start() {
+        Ok(core) => core,
+        Err(error) => {
+            #[cfg(target_os = "linux")]
+            eprintln!(
+                "GRPC_START_DEBUG address={address} pid={} error={error:?}\nBEFORE_RESERVATION_DROP:\n{before_drop}\nAFTER_FAILED_START:\n{}",
+                std::process::id(),
+                rebind_kernel_snapshot(address),
+            );
+            panic!("reserved listener start failed: address={address} error={error:?}");
+        }
+    }
+}
+
 // Debug-only: observe the kernel's actual TCP state and matching owned file descriptors.
 // Keep the original rebind requirement unchanged.
 #[cfg(target_os = "linux")]
-fn rebind_kernel_snapshot(address: SocketAddr) -> String {
+pub(super) fn rebind_kernel_snapshot(address: SocketAddr) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let mut inodes = std::collections::BTreeSet::new();
