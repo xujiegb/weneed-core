@@ -1116,6 +1116,19 @@ where
         }
     }
 
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn test_ktls_backends(
+        &self,
+    ) -> Option<(crate::ktls_stream::KtlsTestBackend, crate::ktls_stream::KtlsTestBackend)> {
+        use crate::ktls_stream::KtlsTestBackend;
+        match &self.state.connection {
+            ConnectionBackend::Rustls(_) => Some((KtlsTestBackend::Rustls, KtlsTestBackend::Rustls)),
+            ConnectionBackend::Ktls(state) => Some(state.test_ktls_backends()),
+            ConnectionBackend::Transitioning => None,
+        }
+    }
+
     #[must_use]
     pub fn with_handshake_addrs(
         mut self,

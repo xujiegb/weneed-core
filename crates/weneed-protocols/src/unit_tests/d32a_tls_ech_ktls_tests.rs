@@ -27,7 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use weneed_config_adapter::{NativeTrustPlan, StreamSecurityPlan, parse_native_config_json};
 
 use crate::ech_client::PreparedClientEch;
-use crate::ktls_stream::ktls_fallback_warning_count;
+use crate::ktls_stream::{KtlsTestBackend, ktls_fallback_warning_count, test_take_ktls_fallback_attempts};
 use crate::live_reload::{CertProviderBackend, LiveReloadRegistry, enter_prepare_scope};
 use crate::raw_tls_config::{
     AcceptServerTlsOutcome, accept_server_tls_async, prepared_client_meta,
@@ -1014,8 +1014,72 @@ fn assert_valid_nss_keylog(content: &str) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn d32a_tls_key_log_file_and_ktls_fallback_dedup() {
+    // Keep global warning deduplication isolated from other parallel libtests.
+    if std::env::var_os("WENEED_KTLS_DEDUP_CHILD").is_none() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "d32a_tls_ech_ktls_tests::d32a_tls_key_log_file_and_ktls_fallback_dedup",
+                "--nocapture",
+            ])
+            .env("WENEED_KTLS_DEDUP_CHILD", "1")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+
+    async fn verify<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static>(
+        client_io: IO,
+        server_io: IO,
+        prepared_srv: &crate::raw_tls_config::PreparedServerTls,
+        cli_plan: &weneed_config_adapter::RawTlsClientPlan,
+        addr: Option<SocketAddr>,
+        payload: &[u8],
+    ) -> ([KtlsTestBackend; 2], [KtlsTestBackend; 2]) {
+        let endpoint = prepared_srv.endpoint();
+        let meta = prepared_client_meta(cli_plan).unwrap();
+        let conn = ClientConnection::new(
+            Arc::clone(&meta.config),
+            ServerName::try_from("ktls.d32a.test").unwrap(),
+        )
+        .unwrap();
+        let mut client = RustlsAsyncStream::new(client_io, conn)
+            .with_client_config_ktls(&meta.config);
+        let (server, ()) = tokio::try_join!(
+            Box::pin(accept_server_tls_async(server_io, &endpoint, None, None, addr)),
+            client.complete_client_handshake(),
+        )
+        .unwrap();
+        let AcceptServerTlsOutcome::Established(mut server) = server else {
+            panic!("unexpected ACME outcome");
+        };
+        assert_eq!(server.requested_server_name(), Some("ktls.d32a.test"));
+        assert_eq!(
+            server.negotiated_protocol_version(),
+            Some(ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            client.negotiated_protocol_version(),
+            Some(ProtocolVersion::TLSv1_3)
+        );
+        let (ctx, crx) = client.test_ktls_backends().unwrap();
+        let (stx, srx) = server.test_ktls_backends().unwrap();
+        client.write_all(payload).await.unwrap();
+        client.flush().await.unwrap();
+        let mut echoed = vec![0; payload.len()];
+        server.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed.as_slice(), payload);
+        server.write_all(&echoed).await.unwrap();
+        server.flush().await.unwrap();
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed.as_slice(), payload);
+        tokio::try_join!(client.shutdown(), server.shutdown()).unwrap();
+        ([ctx, crx], [stx, srx])
+    }
+
     let dir = TempDirGuard::new("keylog_ktls");
     let srv_keylog = dir.path().join("server.keylog");
     let cli_keylog = dir.path().join("client.keylog");
@@ -1036,50 +1100,54 @@ async fn d32a_tls_key_log_file_and_ktls_fallback_dedup() {
         }),
         json!([]),
     );
-    let prepared_srv = Arc::new(prepared_server_with_admission(&srv_plan).unwrap());
+    let prepared_srv = prepared_server_with_admission(&srv_plan).unwrap();
 
-    let before = ktls_fallback_warning_count();
-    let (sni1, ver1, _) = run_async_loopback_handshake(
-        Arc::clone(&prepared_srv),
-        &cli_plan,
-        None,
-        None,
-        None,
-        Some(b"ktls-conn-1"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(sni1.as_deref(), Some("ktls.d32a.test"));
-    assert_eq!(ver1, Some(ProtocolVersion::TLSv1_3));
-    let after1 = ktls_fallback_warning_count();
-    assert!(after1 >= 1, "expected kTLS fallback warning count >= 1, got {after1}");
-    assert!(
-        after1 <= before + 2,
-        "first connection must emit at most deduplicated reason warnings (before={before}, after1={after1})"
-    );
+    assert_eq!(ktls_fallback_warning_count(), 0);
+    assert!(test_take_ktls_fallback_attempts().is_empty());
+    let mut seen = std::collections::HashSet::new();
 
-    let (sni2, ver2, _) = run_async_loopback_handshake(
-        Arc::clone(&prepared_srv),
-        &cli_plan,
-        None,
-        None,
-        None,
-        Some(b"ktls-conn-2"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(sni2.as_deref(), Some("ktls.d32a.test"));
-    assert_eq!(ver2, Some(ProtocolVersion::TLSv1_3));
-    let after2 = ktls_fallback_warning_count();
-    assert_eq!(
-        after2, after1,
-        "repeated kTLS fallback warnings must be deduplicated process-wide"
-    );
+    for payload in [b"ktls-conn-1", b"ktls-conn-2"] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (server, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let (client, server) =
+            verify(client, server, &prepared_srv, &cli_plan, Some(addr), payload).await;
+        let attempts = test_take_ktls_fallback_attempts();
+        eprintln!("kTLS client={client:?}, server={server:?}, reasons={attempts:?}");
+        let fully_active = client == [KtlsTestBackend::Kernel; 2]
+            && server == [KtlsTestBackend::Kernel; 2];
+        assert_eq!(
+            attempts.is_empty(), fully_active,
+            "client={client:?}, server={server:?}, reasons={attempts:?}"
+        );
+        seen.extend(attempts);
+        assert_eq!(ktls_fallback_warning_count(), seen.len(), "reasons={seen:?}");
+        if fully_active && seen.is_empty() {
+            break;
+        }
+    }
 
     let cli_log_text = std::fs::read_to_string(&cli_keylog).unwrap();
     let srv_log_text = std::fs::read_to_string(&srv_keylog).unwrap();
     assert_valid_nss_keylog(&cli_log_text);
     assert_valid_nss_keylog(&srv_log_text);
+
+    // Force repeated fallback only if the first TCP connection used kTLS fully.
+    if seen.is_empty() {
+        for _ in 0..2 {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (client, server) =
+                verify(client, server, &prepared_srv, &cli_plan, None, b"ktls-fallback").await;
+            assert_eq!(client, [KtlsTestBackend::Rustls; 2]);
+            assert_eq!(server, [KtlsTestBackend::Rustls; 2]);
+            let attempts = test_take_ktls_fallback_attempts();
+            eprintln!("kTLS client={client:?}, server={server:?}, reasons={attempts:?}");
+            assert_eq!(attempts, ["non_tcp_transport", "non_tcp_transport"]);
+            seen.extend(attempts);
+            assert_eq!(ktls_fallback_warning_count(), seen.len(), "reasons={seen:?}");
+        }
+    }
 }
 
 #[tokio::test]

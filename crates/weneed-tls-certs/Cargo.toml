@@ -11,6 +11,7 @@ rust-version.workspace = true
 
 [features]
 default = []
+test-support = []
 experimental-vless-raw-async = ["tokio/rt-multi-thread", "weneed-platform-net/experimental-vless-raw-async"]
 
 [dependencies]

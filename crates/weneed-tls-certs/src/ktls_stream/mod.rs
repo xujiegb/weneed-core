@@ -52,9 +52,35 @@ use userspace::{
 static KTLS_WARNED_REASONS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 static KTLS_FALLBACK_WARN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "test-support")]
+std::thread_local! {
+    static TEST_FALLBACK_ATTEMPTS: std::cell::RefCell<Option<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Enables or drains fallback-attempt observation on the current test thread.
+#[cfg(feature = "test-support")]
+pub fn test_take_ktls_fallback_attempts() -> Vec<&'static str> {
+    TEST_FALLBACK_ATTEMPTS.with(|attempts| attempts.replace(Some(Vec::new())).unwrap_or_default())
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KtlsTestBackend {
+    Rustls,
+    Userspace,
+    Kernel,
+}
+
 pub type TcpProbeFn<IO> = for<'a> fn(&'a IO) -> Option<(&'a TcpStream, bool)>;
 
 pub fn warn_ktls_fallback_once(reason_key: &'static str, detail: &str) {
+    #[cfg(feature = "test-support")]
+    TEST_FALLBACK_ATTEMPTS.with(|attempts| {
+        if let Some(attempts) = attempts.borrow_mut().as_mut() {
+            attempts.push(reason_key);
+        }
+    });
     let set = KTLS_WARNED_REASONS.get_or_init(|| Mutex::new(HashSet::new()));
     let newly_inserted = set
         .lock()
@@ -143,6 +169,24 @@ impl ActiveKtlsState {
     #[must_use]
     pub fn metadata(&self) -> &KtlsSessionMetadata {
         &self.meta
+    }
+
+    /// Reports the actual TX and RX record backends, in that order.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn test_ktls_backends(&self) -> (KtlsTestBackend, KtlsTestBackend) {
+        (
+            match &self.tx {
+                #[cfg(target_os = "linux")]
+                TxBackend::Kernel { .. } => KtlsTestBackend::Kernel,
+                TxBackend::Userspace(_) => KtlsTestBackend::Userspace,
+            },
+            match &self.rx {
+                #[cfg(target_os = "linux")]
+                RxBackend::Kernel { .. } => KtlsTestBackend::Kernel,
+                RxBackend::Userspace(_) => KtlsTestBackend::Userspace,
+            },
+        )
     }
 
     #[must_use]
