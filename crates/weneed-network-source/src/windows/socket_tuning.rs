@@ -914,7 +914,7 @@ mod tfo_connect_ex_tests {
         }
 
         // SAFETY: `raw` is a freshly created, bound, uniquely owned Winsock socket.
-        let stream = unsafe { TcpStream::from_raw_socket(raw as u64) };
+        let stream = unsafe { TcpStream::from_raw_socket(raw as _) };
         let opts = crate::SocketTuningOptions {
             is_tcp: true,
             is_ipv6,
