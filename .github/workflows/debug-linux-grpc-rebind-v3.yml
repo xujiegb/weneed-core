@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Debug Linux gRPC independent repetitions
+
+on:
+  push:
+    branches: ['debug/linux-grpc-rebind-v3']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  repeat:
+    name: GNU / ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [parallel-default, parallel-eight, serial-control]
+    steps:
+      - name: Install original dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake ninja-build \
+            clang llvm pkg-config perl python3 binutils tar gzip bindgen libclang-dev strace
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+          targets: x86_64-unknown-linux-gnu
+      - name: Compile once and repeat independent test processes
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -o pipefail
+          mkdir -p debug-logs
+          cargo test --locked -p weneed-runtime --lib --features production --target x86_64-unknown-linux-gnu --no-run
+          status=0
+          for attempt in 1 2 3 4 5 6; do
+            echo "DEBUG_REPETITION mode=$MODE attempt=$attempt"
+            args=()
+            case "$MODE" in
+              parallel-default) args=(grpc_core_tests) ;;
+              parallel-eight) args=(grpc_core_tests -- --test-threads=8) ;;
+              serial-control) args=(grpc_core_tests -- --test-threads=1) ;;
+            esac
+            if ! cargo test --locked -p weneed-runtime --lib --features production --target x86_64-unknown-linux-gnu "${args[@]}" 2>&1 | tee "debug-logs/attempt-$attempt.log"; then
+              status=1
+            fi
+          done
+          grep -nE 'GRPC_(START|REBIND)_DEBUG|AFTER_FAILED_(START|BIND)|OWNED_FD|panicked at|test result:' debug-logs/*.log || true
+          exit "$status"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-grpc-${{ matrix.mode }}
+          path: debug-logs/
+          if-no-files-found: warn
