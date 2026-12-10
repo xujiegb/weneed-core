@@ -1,0 +1,14 @@
+{
+  "inbounds": [{
+    "tag": "local-socks", "listen": "127.0.0.1", "port": 1080,
+    "protocol": "socks", "settings": {"auth": "noauth"}
+  }],
+  "outbounds": [{
+    "tag": "grpc", "protocol": "vless",
+    "settings": {
+      "address": "127.0.0.1", "port": 50051,
+      "id": "00000000-0000-0000-0000-000000000001", "encryption": "none"
+    },
+    "streamSettings": {"network": "grpc", "grpcSettings": {"serviceName": "local-demo"}}
+  }]
+}

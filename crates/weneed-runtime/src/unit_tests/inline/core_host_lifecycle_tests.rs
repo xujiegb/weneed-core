@@ -1,0 +1,2362 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls::RootCertStore;
+use rustls::client::WebPkiServerVerifier;
+use weneed_config_adapter::{CoreConfigPlan, parse_core_config_json};
+use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
+
+use crate::{
+    NetworkAdmissionError, NetworkAuthority, NetworkPath, NetworkSource, NetworkSourceSnapshot,
+    PathId, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
+    PlatformNetworkReport, PlatformPolicyError, PlatformSocketDescriptor, PlatformSocketPolicy,
+    PlatformSocketRef, RealityClientDeadlinePolicy, SocksHandshakePolicy, SocksListenerPolicy,
+    SocksSessionPolicy, VlessXhttpClientEndpointPolicy,
+};
+
+use super::{
+    ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy, CoreHostPolicyError,
+    CoreInstanceBuilder, CoreLifecycleState, CorePrepareError, CoreSocksExecutionMode,
+    CoreStartFailure, CoreSupervisorSpawner, CoreSupervisorTask, CoreVlessClientConfig,
+    CoreVlessEndpointPlan, CoreVlessEndpointStartFailure, CoreWaitError, PreparedCorePlan,
+    prepare_vless_endpoint_plans, select_ws_execution,
+};
+
+#[cfg(feature = "experimental-h1-async-socks")]
+use super::CoreShared;
+
+const TEST_POLL: Duration = Duration::from_millis(10);
+const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct NeverResolver;
+
+impl Resolver for NeverResolver {
+    fn lookup(
+        &self,
+        _domain: &DomainName,
+        _query: ResolveQuery,
+    ) -> Result<Vec<IpAddr>, ResolveError> {
+        panic!("literal-target Core tests must not resolve")
+    }
+}
+
+struct PanickingResolver;
+
+impl Resolver for PanickingResolver {
+    fn lookup(
+        &self,
+        _domain: &DomainName,
+        _query: ResolveQuery,
+    ) -> Result<Vec<IpAddr>, ResolveError> {
+        panic!("intentional Core startup resolver panic")
+    }
+}
+
+struct GatedResolver {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+}
+
+impl Resolver for GatedResolver {
+    fn lookup(
+        &self,
+        _domain: &DomainName,
+        _query: ResolveQuery,
+    ) -> Result<Vec<IpAddr>, ResolveError> {
+        self.entered.wait();
+        self.release.wait();
+        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    }
+}
+
+#[derive(Default)]
+struct RecordingPolicy {
+    descriptors: Mutex<Vec<PlatformSocketDescriptor>>,
+}
+
+impl RecordingPolicy {
+    fn descriptors(&self) -> Vec<PlatformSocketDescriptor> {
+        super::lock_recover(&self.descriptors).clone()
+    }
+}
+
+impl PlatformSocketPolicy for RecordingPolicy {
+    fn protect(
+        &self,
+        descriptor: PlatformSocketDescriptor,
+        socket: PlatformSocketRef<'_>,
+    ) -> Result<(), PlatformPolicyError> {
+        let local = socket.local_addr().unwrap_or(None);
+        assert!(local.is_none_or(|address| address.port() == 0));
+        super::lock_recover(&self.descriptors).push(descriptor);
+        Ok(())
+    }
+}
+
+struct FailingSupervisorSpawner;
+
+impl CoreSupervisorSpawner for FailingSupervisorSpawner {
+    fn spawn(
+        &self,
+        task: CoreSupervisorTask,
+    ) -> Result<thread::JoinHandle<()>, std::io::ErrorKind> {
+        drop(task);
+        Err(std::io::ErrorKind::Other)
+    }
+}
+
+struct CancellingSupervisorSpawner {
+    control: CoreControl,
+}
+
+impl CoreSupervisorSpawner for CancellingSupervisorSpawner {
+    fn spawn(
+        &self,
+        task: CoreSupervisorTask,
+    ) -> Result<thread::JoinHandle<()>, std::io::ErrorKind> {
+        self.control.request_shutdown();
+        thread::Builder::new()
+            .name("weneed-core-cancelling-test".to_owned())
+            .spawn(task)
+            .map_err(|error| error.kind())
+    }
+}
+
+fn listener_policy() -> SocksListenerPolicy {
+    let handshake = SocksHandshakePolicy::new(Duration::from_millis(500), TEST_POLL).unwrap();
+    let session =
+        SocksSessionPolicy::new(handshake, Duration::from_millis(750), TEST_POLL).unwrap();
+    SocksListenerPolicy::new(8, 16, TEST_POLL, Duration::from_secs(1), session).unwrap()
+}
+
+fn core_policy() -> CoreHostPolicy {
+    CoreHostPolicy::new(
+        8,
+        listener_policy(),
+        TEST_POLL,
+        TEST_POLL,
+        Duration::from_secs(2),
+    )
+    .unwrap()
+}
+
+fn dynamic_listener() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    (listener, address)
+}
+
+fn blackhole_config(addrs: &[SocketAddr], tags: &[&str]) -> CoreConfigPlan {
+    config_with_outbound(
+        addrs,
+        tags,
+        r#"{"protocol":"blackhole","tag":"blocked"}"#,
+        None,
+    )
+}
+
+fn direct_config(addrs: &[SocketAddr], tags: &[&str]) -> CoreConfigPlan {
+    config_with_outbound(
+        addrs,
+        tags,
+        r#"{"protocol":"freedom","tag":"direct","settings":{}}"#,
+        None,
+    )
+}
+
+fn configured_hosts_config(
+    listener: SocketAddr,
+    outbound: &str,
+    domain: &str,
+) -> CoreConfigPlan {
+    let extra = format!(r#", "dns":{{"hosts":{{"full:{domain}":"127.0.0.1"}}}}"#);
+    config_with_outbound(&[listener], &["local"], outbound, Some(&extra))
+}
+
+fn configured_classic_config(listener: SocketAddr, outbound: &str) -> CoreConfigPlan {
+    config_with_outbound(
+        &[listener],
+        &["local"],
+        outbound,
+        Some(r#", "dns":{"servers":["127.0.0.1"]}"#),
+    )
+}
+
+fn configured_classic_at_config(
+    listener: SocketAddr,
+    outbound: &str,
+    dns: SocketAddr,
+) -> CoreConfigPlan {
+    let extra = format!(
+        r#", "dns":{{"queryStrategy":"UseIPv4","servers":[{{"address":"{}","port":{},"queryStrategy":"UseIPv4","timeoutMs":5000}}]}}"#,
+        dns.ip(),
+        dns.port()
+    );
+    config_with_outbound(&[listener], &["local"], outbound, Some(&extra))
+}
+
+fn vless_config(listener: SocketAddr) -> CoreConfigPlan {
+    let outbound = vless_outbound("127.0.0.1");
+    config_with_outbound(&[listener], &["local"], &outbound, None)
+}
+
+fn vless_outbound(address: &str) -> String {
+    format!(
+        r#"{{
+            "protocol":"vless","tag":"proxy",
+            "settings":{{
+                "address":"{address}","port":8443,
+                "id":"00112233-4455-6677-8899-aabbccddeeff",
+                "encryption":"none"
+            }},
+            "streamSettings":{{
+                "network":"xhttp","security":"reality",
+                "realitySettings":{{
+                    "fingerprint":"chrome","serverName":"reality.example",
+                    "password":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "shortId":"1020304050607080"
+                }},
+                "xhttpSettings":{{
+                    "mode":"stream-one","host":"front.example","path":"api"
+                }}
+            }}
+        }}"#,
+    )
+}
+
+fn vless_client_config() -> CoreVlessClientConfig {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let roots = webpki_roots::TLS_SERVER_ROOTS
+        .iter()
+        .cloned()
+        .collect::<RootCertStore>();
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .unwrap();
+    let reality = RealityClientDeadlinePolicy::new(
+        Duration::from_secs(1),
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        TEST_POLL,
+    )
+    .unwrap();
+    let endpoint = VlessXhttpClientEndpointPolicy::new(
+        reality,
+        Duration::from_millis(500),
+        TEST_POLL,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    CoreVlessClientConfig::new(endpoint, [0, 0, 1], provider, verifier)
+}
+
+fn config_with_outbound(
+    addrs: &[SocketAddr],
+    tags: &[&str],
+    outbound: &str,
+    extra: Option<&str>,
+) -> CoreConfigPlan {
+    assert_eq!(addrs.len(), tags.len());
+    let inbounds = addrs
+        .iter()
+        .zip(tags)
+        .map(|(address, tag)| {
+            format!(
+                r#"{{"protocol":"socks","tag":"{tag}","listen":"{}","port":{},"settings":{{}}}}"#,
+                address.ip(),
+                address.port()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    parse_core_config_json(&format!(
+        r#"{{"inbounds":[{inbounds}],"outbounds":[{outbound}]{} }}"#,
+        extra.unwrap_or_default()
+    ))
+    .unwrap()
+}
+
+fn vmess_config(addrs: &[SocketAddr], tags: &[&str]) -> CoreConfigPlan {
+    config_with_outbound(
+        addrs,
+        tags,
+        r#"{
+            "protocol":"vmess","tag":"proxy",
+            "settings":{
+                "address":"node.invalid","port":443,
+                "id":"00112233-4455-6677-8899-aabbccddeeff",
+                "security":"aes-128-gcm","alterId":0
+            },
+            "streamSettings":{"network":"tcp","security":"none"}
+        }"#,
+        None,
+    )
+}
+
+#[test]
+fn vmess_sync_default_selects_native_raw_and_rejects_other_explicit_modes() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let config = vmess_config(&[listener], &["local"]);
+    assert_eq!(
+        select_ws_execution(&config, CoreSocksExecutionMode::Sync, core_policy()).unwrap(),
+        CoreSocksExecutionMode::NativeVlessRawExperimental
+    );
+    assert_eq!(
+        select_ws_execution(
+            &config,
+            CoreSocksExecutionMode::NativeVlessRawExperimental,
+            core_policy()
+        )
+        .unwrap(),
+        CoreSocksExecutionMode::NativeVlessRawExperimental
+    );
+    for mode in [
+        CoreSocksExecutionMode::NativeH1Experimental,
+        CoreSocksExecutionMode::NativeH2Experimental,
+        CoreSocksExecutionMode::NativeVlessRawServerExperimental,
+    ] {
+        assert_eq!(
+            select_ws_execution(&config, mode, core_policy()).unwrap_err(),
+            CorePrepareError::VmessExecutionModeConflict
+        );
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+#[test]
+fn complete_vmess_prepare_selects_native_raw_without_dns_or_socket_effects() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let platform = PlatformNetwork::default();
+    let prepared = prepare(vmess_config(&[listener], &["local"]), platform.clone()).unwrap();
+    assert_eq!(
+        prepared.status().socks_execution_mode(),
+        CoreSocksExecutionMode::NativeVlessRawExperimental
+    );
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+}
+
+#[cfg(not(feature = "experimental-vless-raw-async"))]
+#[test]
+fn vmess_without_raw_feature_fails_before_socket_effects() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let platform = PlatformNetwork::default();
+    assert_eq!(
+        prepare(vmess_config(&[listener], &["local"]), platform.clone()).unwrap_err(),
+        CorePrepareError::NativeRawSocksFeatureUnavailable
+    );
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+}
+
+fn prepare(
+    config: CoreConfigPlan,
+    platform: PlatformNetwork,
+) -> Result<PreparedCorePlan, CorePrepareError> {
+    CoreInstanceBuilder::new(config, NeverResolver, FirstAddress, platform, core_policy())
+        .prepare()
+}
+
+#[test]
+fn feature_compilation_keeps_the_default_core_mode_synchronous() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let policy = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
+    let prepared = CoreInstanceBuilder::new(
+        blackhole_config(&[listener], &["local"]),
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    assert_eq!(
+        prepared.status().socks_execution_mode(),
+        CoreSocksExecutionMode::Sync
+    );
+    assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
+    assert!(
+        policy.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        policy.descriptors()
+    );
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+}
+
+#[cfg(not(feature = "experimental-vless-raw-async"))]
+#[test]
+fn absent_raw_feature_rejects_both_builders_without_socket_effects() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let policy = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
+    let plan = || blackhole_config(&[listener], &["local"]);
+    let injected = CoreInstanceBuilder::new(
+        plan(),
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
+    .prepare();
+    let configured = ConfiguredCoreInstanceBuilder::new(
+        plan(),
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
+    .prepare();
+    assert!(matches!(
+        injected,
+        Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
+    ));
+    assert!(matches!(
+        configured,
+        Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
+    ));
+    assert!(
+        policy.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        policy.descriptors()
+    );
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+}
+
+#[cfg(not(feature = "experimental-h2-async"))]
+#[test]
+fn absent_native_h2_feature_rejects_both_builders_before_dns_or_owner_preparation() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let policy = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
+    let configured_case = || {
+        configured_hosts_config(
+            listener,
+            r#"{"protocol":"blackhole","tag":"blocked"}"#,
+            "feature-check.test",
+        )
+    };
+    let injected = CoreInstanceBuilder::new(
+        blackhole_config(&[listener], &["local"]),
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeH2Experimental)
+    .prepare();
+    let configured = ConfiguredCoreInstanceBuilder::new(
+        configured_case(),
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeH2Experimental)
+    .prepare();
+    assert!(matches!(
+        injected,
+        Err(CorePrepareError::NativeH2SocksFeatureUnavailable)
+    ));
+    assert!(matches!(
+        configured,
+        Err(CorePrepareError::NativeH2SocksFeatureUnavailable)
+    ));
+    // Each builder's own identical parsed configuration remains eligible
+    // for Sync. The configured-DNS builder requires effective DNS, whereas
+    // the injected-resolver builder uses the existing no-DNS fixture.
+    let injected_sync = CoreInstanceBuilder::new(
+        blackhole_config(&[listener], &["local"]),
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    let configured_sync = ConfiguredCoreInstanceBuilder::new(
+        configured_case(),
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    for prepared in [injected_sync, configured_sync] {
+        assert_eq!(
+            prepared.status().socks_execution_mode(),
+            CoreSocksExecutionMode::Sync
+        );
+        assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
+    }
+    assert!(
+        policy.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        policy.descriptors()
+    );
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+    eprintln!(
+        "H2_CORE05_MISSING_FEATURE builders=2 native_rejected=2 default_sync_prepared=2 start_called=false"
+    );
+}
+
+#[cfg(not(feature = "experimental-h1-async-socks"))]
+#[test]
+fn absent_native_feature_rejects_both_builders_before_dns_or_owner_preparation() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let policy = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
+    let injected = CoreInstanceBuilder::new(
+        blackhole_config(&[listener], &["local"]),
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeH1Experimental)
+    .prepare();
+    let configured = ConfiguredCoreInstanceBuilder::new(
+        blackhole_config(&[listener], &["local"]),
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeH1Experimental)
+    .prepare();
+    assert!(matches!(
+        injected,
+        Err(CorePrepareError::NativeSocksFeatureUnavailable)
+    ));
+    assert!(matches!(
+        configured,
+        Err(CorePrepareError::NativeSocksFeatureUnavailable)
+    ));
+    assert!(
+        policy.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        policy.descriptors()
+    );
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+}
+
+#[test]
+fn synchronous_plain_h1_core_prepares_its_own_endpoint_without_effects() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let outbound = r#"{
+        "protocol":"vless","tag":"native-compatible",
+        "settings":{"address":"127.0.0.1","port":19080,
+            "id":"00112233-4455-6677-8899-aabbccddeeff","encryption":"none"},
+        "streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{
+            "host":"example.com","path":"/xhttp/","mode":"packet-up",
+            "headers":{"User-Agent":"curl"},"uplinkDataPlacement":"body",
+            "xmux":{"maxConnections":1,"hMaxRequestTimes":100000}
+        }}
+    }"#;
+    let configuration = config_with_outbound(&[listener], &["local"], outbound, None);
+    let policy = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
+    let client = vless_client_config();
+    #[cfg(feature = "experimental-h1-async-client")]
+    let run = crate::H1AckQualification::new(1, 1, 1).unwrap();
+    #[cfg(feature = "experimental-h1-async-client")]
+    let client = {
+        assert!(client.h1_ack_qualification().is_none());
+        client.with_h1_ack_qualification(run.clone())
+    };
+    let plans =
+        prepare_vless_endpoint_plans(&configuration, &platform, core_policy(), Some(&client))
+            .unwrap();
+    assert_eq!(plans.len(), 1);
+    let CoreVlessEndpointPlan::PlainH1(plan) = &plans[0].1 else {
+        panic!("plain H1 must retain its own prepared transport")
+    };
+    assert_eq!(
+        plan.policy().header_timeout(),
+        client.endpoint_policy().h2_header_timeout()
+    );
+    assert_eq!(
+        plan.policy().connect_poll_interval(),
+        client.endpoint_policy().io_poll_interval()
+    );
+    let prepared = CoreInstanceBuilder::new(
+        configuration,
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_vless_client(client)
+    .prepare()
+    .unwrap();
+    assert_eq!(
+        prepared.status().socks_execution_mode(),
+        CoreSocksExecutionMode::Sync
+    );
+    assert!(
+        policy.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        policy.descriptors()
+    );
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+    #[cfg(feature = "experimental-h1-async-client")]
+    assert!(run.session_handles().is_empty(), "expected no session handles");
+}
+
+#[test]
+fn browser_tls_core_prepares_separate_h1_h2_endpoints_from_formal_json() {
+    let listener = "127.0.0.1:1080".parse().unwrap();
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::all(),
+    );
+    for fingerprint in ["chrome", "firefox", "safari", "HelloGolang_1_26_8"] {
+        for (alpn, mode, http1) in [
+            ("http/1.1", "packet-up", true),
+            ("h2", "packet-up", false),
+            ("h2", "stream-one", false),
+            ("h2", "stream-up", false),
+            ("h2", "auto", false),
+        ] {
+            let outbound = serde_json::json!({"protocol":"vless","tag":"browser-profile","settings":{"address":"127.0.0.1","port":19080,"id":"00112233-4455-6677-8899-aabbccddeeff","encryption":"none"},"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"edge.example","fingerprint":fingerprint,"alpn":[alpn]},"xhttpSettings":{"host":"front.example","path":"/xhttp/","mode":mode,"headers":{"User-Agent":"curl"}}}}).to_string();
+            let config = config_with_outbound(&[listener], &["local"], &outbound, None);
+            let client = vless_client_config();
+            let mut plans =
+                prepare_vless_endpoint_plans(&config, &platform, core_policy(), Some(&client))
+                    .unwrap();
+            assert_eq!(plans.len(), 1);
+            let (_, plan) = plans.pop().unwrap();
+            assert_eq!(
+                matches!(&plan, super::CoreVlessEndpointPlan::PlainH1(_)),
+                http1
+            );
+            let endpoint = plan
+                .spawn("127.0.0.1:19080".parse().unwrap(), None, &client)
+                .unwrap();
+            match endpoint {
+                super::CoreVlessEndpoint::PlainH1(endpoint) => {
+                    let report = endpoint.shutdown();
+                    assert_eq!(report.live_connections(), 0);
+                }
+                super::CoreVlessEndpoint::RealityH2(endpoint) => {
+                    let report = endpoint.shutdown();
+                    assert_eq!(report.parent_workers_remaining(), 0);
+                    assert_eq!(report.parent_workers_observed(), 0);
+                }
+            }
+            CoreInstanceBuilder::new(
+                config,
+                NeverResolver,
+                FirstAddress,
+                platform.clone(),
+                core_policy(),
+            )
+            .with_vless_client(client)
+            .prepare()
+            .unwrap();
+        }
+    }
+    assert_eq!(platform.report(), PlatformNetworkReport::default());
+}
+
+#[cfg(feature = "experimental-h1-async-socks")]
+#[test]
+fn native_rollback_preserves_the_first_authoritative_shutdown_instant() {
+    let shared = CoreShared::new(CoreSocksExecutionMode::NativeH1Experimental);
+    let first = Instant::now();
+    let later = first + Duration::from_millis(10);
+    shared.observe_native_rollback_start(later);
+    shared.observe_native_rollback_start(first);
+    shared.observe_native_rollback_start(later);
+    assert_eq!(shared.begin_stopping(), first);
+    assert_eq!(
+        shared.status().socks_execution_mode(),
+        CoreSocksExecutionMode::NativeH1Experimental
+    );
+    assert!(shared.native_socks_snapshot().is_none());
+    assert!(
+        shared.drain_native_socks_sessions().is_empty(),
+        "expected no native SOCKS sessions"
+    );
+}
+
+fn blackhole_exchange(listener: SocketAddr) {
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    let mut client = TcpStream::connect(listener).unwrap();
+    client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.write_all(&connect_request(target)).unwrap();
+    let mut method = [0_u8; 2];
+    client.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut reply = [0_u8; 10];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], &[5, 2, 0, 1]);
+}
+
+fn freedom_exchange(listener: SocketAddr, target: SocketAddr) {
+    let mut request = connect_request(target);
+    request.extend_from_slice(b"ping");
+    let mut client = TcpStream::connect(listener).unwrap();
+    client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.write_all(&request).unwrap();
+    let mut method = [0_u8; 2];
+    client.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut reply = [0_u8; 10];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    assert_eq!(response, b"pong");
+}
+
+fn freedom_domain_exchange(listener: SocketAddr, domain: &str, port: u16) {
+    let mut request = domain_connect_request(domain, port);
+    request.extend_from_slice(b"ping");
+    let mut client = TcpStream::connect(listener).unwrap();
+    client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.write_all(&request).unwrap();
+    let mut method = [0_u8; 2];
+    client.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut reply = [0_u8; 10];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    assert_eq!(response, b"pong");
+}
+
+fn connect_request(target: SocketAddr) -> Vec<u8> {
+    let SocketAddr::V4(target) = target else {
+        panic!("Core Host tests use IPv4 loopback")
+    };
+    let mut request = vec![5, 1, 0, 5, 1, 0, 1];
+    request.extend_from_slice(&target.ip().octets());
+    request.extend_from_slice(&target.port().to_be_bytes());
+    request
+}
+
+fn domain_connect_request(domain: &str, port: u16) -> Vec<u8> {
+    let length = u8::try_from(domain.len()).unwrap();
+    let mut request = vec![5, 1, 0, 5, 1, 0, 3, length];
+    request.extend_from_slice(domain.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    request
+}
+
+fn spawn_target(listener: TcpListener) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let (mut target, _) = listener.accept().unwrap();
+        target.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        target.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut payload = Vec::new();
+        target.read_to_end(&mut payload).unwrap();
+        assert_eq!(payload, b"ping");
+        target.write_all(b"pong").unwrap();
+        target.shutdown(Shutdown::Write).unwrap();
+    })
+}
+
+struct CountingSource {
+    stops: std::sync::atomic::AtomicUsize,
+}
+
+impl NetworkSource for CountingSource {
+    fn snapshot(&self) -> Result<NetworkSourceSnapshot, crate::NetworkSourceError> {
+        Ok(NetworkSourceSnapshot {
+            source_epoch: 1,
+            accepted_sequence: 1,
+            default_ipv4: Some(PathId(1)),
+            paths: vec![NetworkPath::new(PathId(1), None)],
+            resolver_view: 1,
+        })
+    }
+
+    fn stop(&self) {
+        self.stops.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn counting_platform() -> (Arc<CountingSource>, NetworkAuthority, PlatformNetwork) {
+    let source = Arc::new(CountingSource {
+        stops: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let authority = NetworkAuthority::from_source(source.clone()).unwrap();
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp),
+    )
+    .with_network_authority(authority.clone());
+    (source, authority, platform)
+}
+
+#[test]
+fn normal_finish_and_start_failure_stop_authority_with_external_clones() {
+    let (reservation, listener) = dynamic_listener();
+    drop(reservation);
+    let (source, authority, platform) = counting_platform();
+    let instance = prepare(direct_config(&[listener], &["local"]), platform)
+        .unwrap()
+        .start()
+        .unwrap();
+    instance.shutdown().unwrap();
+    assert!(authority.snapshot().stopped);
+    assert_eq!(source.stops.load(std::sync::atomic::Ordering::Acquire), 1);
+    assert_eq!(
+        authority.begin_candidate().unwrap_err(),
+        NetworkAdmissionError::Stopped
+    );
+
+    let (other_source, other_authority, _) = counting_platform();
+    other_authority.begin_candidate().unwrap();
+    other_authority.stop();
+    assert_eq!(
+        other_source
+            .stops
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+
+    let (held_reservation, failed_listener) = dynamic_listener();
+    let (failed_source, failed_authority, failed_platform) = counting_platform();
+    let error = prepare(
+        direct_config(&[failed_listener], &["local"]),
+        failed_platform,
+    )
+    .unwrap()
+    .start()
+    .unwrap_err();
+    assert!(matches!(
+        error.failure(),
+        CoreStartFailure::ListenerBind { .. }
+    ));
+    assert!(failed_authority.snapshot().stopped);
+    assert_eq!(
+        failed_source
+            .stops
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+    assert_eq!(
+        failed_authority.begin_candidate().unwrap_err(),
+        NetworkAdmissionError::Stopped
+    );
+    drop(held_reservation);
+}
+fn relay_snapshot(sequence: u64, default: u64, paths: &[(u64, u8)]) -> NetworkSourceSnapshot {
+    NetworkSourceSnapshot {
+        source_epoch: 1,
+        accepted_sequence: sequence,
+        default_ipv4: Some(PathId(default)),
+        paths: paths
+            .iter()
+            .map(|(id, octet)| {
+                NetworkPath::new(
+                    PathId(*id),
+                    Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, *octet))),
+                )
+            })
+            .collect(),
+        resolver_view: 1,
+    }
+}
+
+fn established_socks(listener: SocketAddr, target: SocketAddr) -> TcpStream {
+    let mut client = TcpStream::connect(listener).unwrap();
+    client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.write_all(&connect_request(target)).unwrap();
+    let mut method = [0_u8; 2];
+    client.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut reply = [0_u8; 10];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    client
+}
+
+#[test]
+fn direct_socks_relay_retains_path_lease_until_each_relay_owner_exits() {
+    let (core_reservation, core_listener) = dynamic_listener();
+    drop(core_reservation);
+    let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = target_listener.local_addr().unwrap();
+    let (peers_tx, peers) = mpsc::sync_channel(2);
+    let (first_closed_tx, first_closed) = mpsc::sync_channel(1);
+    let target_worker = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for connection_index in 0..2 {
+            let (mut stream, peer) = target_listener.accept().unwrap();
+            peers_tx.send(peer.ip()).unwrap();
+            let first_closed = (connection_index == 0).then(|| first_closed_tx.clone());
+            workers.push(thread::spawn(move || {
+                loop {
+                    let mut payload = [0_u8; 4];
+                    match stream.read_exact(&mut payload) {
+                        Ok(()) => stream.write_all(&payload).unwrap(),
+                        Err(_) => break,
+                    }
+                }
+                if connection_index == 0 {
+                    let _ = first_closed.unwrap().send(());
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    let authority =
+        NetworkAuthority::from_snapshot(relay_snapshot(1, 1, &[(1, 1), (2, 2)])).unwrap();
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp),
+    )
+    .with_network_authority(authority.clone());
+    let instance = prepare(direct_config(&[core_listener], &["local"]), platform)
+        .unwrap()
+        .start()
+        .unwrap();
+
+    let mut first = established_socks(core_listener, target);
+    assert_eq!(authority.snapshot().active_leases, 1);
+    authority
+        .apply_snapshot(relay_snapshot(2, 2, &[(1, 1), (2, 2)]))
+        .unwrap();
+    let mut second = established_socks(core_listener, target);
+    assert_eq!(authority.snapshot().active_leases, 2);
+    let mut observed_peers = vec![
+        peers.recv_timeout(TEST_TIMEOUT).unwrap(),
+        peers.recv_timeout(TEST_TIMEOUT).unwrap(),
+    ];
+    observed_peers.sort();
+    assert_eq!(
+        observed_peers,
+        vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ]
+    );
+
+    authority
+        .apply_snapshot(relay_snapshot(3, 2, &[(2, 2)]))
+        .unwrap();
+    let mut closed = [0_u8; 1];
+    let first_result = first.read(&mut closed);
+    match first_result {
+        Ok(0) => {}
+        Ok(count) => panic!("A disconnect returned payload bytes: {count}"),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected
+            ) => {}
+        Err(error) => panic!("A disconnect was not a real terminal error: {error:?}"),
+    }
+    first_closed
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("A target relay did not exit before client release");
+    second.write_all(b"ping").unwrap();
+    let mut echo = [0_u8; 4];
+    second.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"ping");
+    drop((first, second));
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while authority.snapshot().active_leases != 0 && Instant::now() < deadline {
+        thread::sleep(TEST_POLL);
+    }
+    assert_eq!(authority.snapshot().active_leases, 0);
+    instance.shutdown().unwrap();
+    target_worker.join().unwrap();
+}
+#[test]
+fn policy_rejects_unbounded_parent_child_relationships() {
+    assert_eq!(
+        CoreHostPolicy::new(
+            0,
+            listener_policy(),
+            TEST_POLL,
+            TEST_POLL,
+            Duration::from_secs(2),
+        ),
+        Err(CoreHostPolicyError::ZeroSocksInbounds)
+    );
+    assert_eq!(
+        CoreHostPolicy::new(
+            1,
+            listener_policy(),
+            Duration::ZERO,
+            TEST_POLL,
+            Duration::from_secs(2),
+        ),
+        Err(CoreHostPolicyError::ZeroConnectPollInterval)
+    );
+    assert_eq!(
+        CoreHostPolicy::new(
+            1,
+            listener_policy(),
+            TEST_POLL,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ),
+        Err(CoreHostPolicyError::DispatcherExceedsListenerShutdown)
+    );
+    assert_eq!(
+        CoreHostPolicy::new(
+            1,
+            listener_policy(),
+            TEST_POLL,
+            TEST_POLL,
+            Duration::from_millis(500),
+        ),
+        Err(CoreHostPolicyError::ListenerExceedsCoreShutdown)
+    );
+}
+
+#[test]
+fn preparation_closes_tags_addresses_dns_and_outbounds_without_side_effects() {
+    let (_, first) = dynamic_listener();
+    let (_, second) = dynamic_listener();
+    let recording = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(recording.clone(), PlatformNetworkCoverage::none());
+
+    let no_inbounds =
+        parse_core_config_json(r#"{"outbounds":[{"protocol":"blackhole","tag":"blocked"}]}"#)
+            .unwrap();
+    assert_eq!(
+        prepare(no_inbounds, platform.clone()).unwrap_err(),
+        CorePrepareError::NoInbounds
+    );
+
+    let one_listener_policy = CoreHostPolicy::new(
+        1,
+        listener_policy(),
+        TEST_POLL,
+        TEST_POLL,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let too_many = blackhole_config(&[first, second], &["one", "two"]);
+    assert_eq!(
+        CoreInstanceBuilder::new(
+            too_many,
+            NeverResolver,
+            FirstAddress,
+            platform.clone(),
+            one_listener_policy,
+        )
+        .prepare()
+        .unwrap_err(),
+        CorePrepareError::TooManyInbounds { count: 2, limit: 1 }
+    );
+
+    let duplicate_tag = blackhole_config(&[first, second], &["same", "same"]);
+    assert_eq!(
+        prepare(duplicate_tag, platform.clone()).unwrap_err(),
+        CorePrepareError::DuplicateInboundTag {
+            first_index: 0,
+            duplicate_index: 1,
+        }
+    );
+
+    let duplicate_address = blackhole_config(&[first, first], &["one", "two"]);
+    assert_eq!(
+        prepare(duplicate_address, platform.clone()).unwrap_err(),
+        CorePrepareError::DuplicateListenerAddress {
+            first_index: 0,
+            duplicate_index: 1,
+        }
+    );
+
+    let empty_tag = blackhole_config(&[first], &[""]);
+    assert_eq!(
+        prepare(empty_tag, platform.clone()).unwrap_err(),
+        CorePrepareError::EmptyInboundTag { inbound_index: 0 }
+    );
+
+    let configured_dns = config_with_outbound(
+        &[first],
+        &["one"],
+        r#"{"protocol":"blackhole","tag":"blocked"}"#,
+        Some(r#", "dns":{"hosts":{"full:configured.test":"127.0.0.1"}}"#),
+    );
+    assert_eq!(
+        prepare(configured_dns, platform.clone()).unwrap_err(),
+        CorePrepareError::ConfiguredDnsOwnerRequired
+    );
+
+    let no_outbound = parse_core_config_json(&format!(
+        r#"{{"inbounds":[{{"protocol":"socks","tag":"one","listen":"{}","port":{},"settings":{{}}}}]}}"#,
+        first.ip(),
+        first.port()
+    ))
+    .unwrap();
+    assert!(matches!(
+        prepare(no_outbound, platform.clone()),
+        Err(CorePrepareError::Dispatcher(
+            super::TcpDispatcherBuildError::NoOutbounds
+        ))
+    ));
+
+    assert!(matches!(
+        prepare(direct_config(&[first], &["one"]), platform.clone()),
+        Err(CorePrepareError::Dispatcher(
+            super::TcpDispatcherBuildError::PlatformCoverage(
+                crate::PlatformNetworkError::UnsupportedPurpose {
+                    purpose: PlatformNetworkPurpose::FreedomTcp,
+                }
+            )
+        ))
+    ));
+
+    assert!(
+        recording.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        recording.descriptors()
+    );
+    assert_eq!(platform.report().sockets_created(), 0);
+    assert_eq!(platform.report().policy_calls(), 0);
+}
+
+#[test]
+fn configured_dns_requires_explicit_owner_and_platform_coverage_before_effects() {
+    let (reservation, listener) = dynamic_listener();
+    let recording = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(recording.clone(), PlatformNetworkCoverage::none());
+    let outbound = r#"{"protocol":"blackhole","tag":"blocked"}"#;
+
+    assert_eq!(
+        prepare(
+            configured_classic_config(listener, outbound),
+            platform.clone()
+        )
+        .unwrap_err(),
+        CorePrepareError::ConfiguredDnsOwnerRequired
+    );
+    assert!(matches!(
+        ConfiguredCoreInstanceBuilder::new(
+            configured_classic_config(listener, outbound),
+            FirstAddress,
+            platform.clone(),
+            core_policy(),
+        )
+        .prepare(),
+        Err(CorePrepareError::ConfiguredDnsPlatformCoverage(
+            crate::PlatformNetworkError::UnsupportedPurpose {
+                purpose: PlatformNetworkPurpose::DnsClassicUdp,
+            }
+        ))
+    ));
+    assert!(
+        recording.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        recording.descriptors()
+    );
+    assert_eq!(platform.report().sockets_created(), 0);
+    assert_eq!(platform.report().policy_calls(), 0);
+    drop(reservation);
+}
+
+#[test]
+fn configured_dns_owner_resolves_freedom_and_joins_into_core_report() {
+    let (socks_reservation, socks_addr) = dynamic_listener();
+    let (target, target_addr) = dynamic_listener();
+    let target_worker = spawn_target(target);
+    let recording = Arc::new(RecordingPolicy::default());
+    let coverage = PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp);
+    let platform = PlatformNetwork::new(recording.clone(), coverage);
+    let config = configured_hosts_config(
+        socks_addr,
+        r#"{"protocol":"freedom","tag":"direct","settings":{}}"#,
+        "configured-target.test",
+    );
+    let prepared = ConfiguredCoreInstanceBuilder::new(
+        config,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    assert_eq!(platform.report().sockets_created(), 0);
+    drop(socks_reservation);
+    let core = prepared.start().unwrap();
+
+    freedom_domain_exchange(
+        core.listener_addrs()[0],
+        "configured-target.test",
+        target_addr.port(),
+    );
+    target_worker.join().unwrap();
+    let report = core.shutdown().unwrap();
+
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(report.dispatcher().established(), 1);
+    let network = report.configured_network().unwrap();
+    assert_eq!(network.commands_admitted(), 1);
+    assert_eq!(network.lookups_succeeded(), 1);
+    assert_eq!(network.lookups_failed(), 0);
+    assert_eq!(network.dials_succeeded(), 0);
+    assert_eq!(network.udp_queries(), 0);
+    assert_eq!(report.platform().connects_completed(), 1);
+    let descriptors = recording.descriptors();
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors[0].attempt_id(), 1);
+    assert_eq!(descriptors[0].purpose(), PlatformNetworkPurpose::FreedomTcp);
+    drop(TcpListener::bind(socks_addr).unwrap());
+}
+
+#[test]
+fn two_configured_dns_cores_isolate_owners_cancellation_and_attempt_ids() {
+    let (core_one_reservation, core_one_addr) = dynamic_listener();
+    let (core_two_reservation, core_two_addr) = dynamic_listener();
+    let (target_one, target_one_addr) = dynamic_listener();
+    let (target_two, target_two_addr) = dynamic_listener();
+    let target_one_worker = spawn_target(target_one);
+    let target_two_worker = spawn_target(target_two);
+
+    let policy_one = Arc::new(RecordingPolicy::default());
+    let policy_two = Arc::new(RecordingPolicy::default());
+    let coverage = PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp);
+    let platform_one = PlatformNetwork::new(policy_one.clone(), coverage);
+    let platform_two = PlatformNetwork::new(policy_two.clone(), coverage);
+    let outbound = r#"{"protocol":"freedom","tag":"direct","settings":{}}"#;
+    let domain = "isolated-configured.test";
+    let prepared_one = ConfiguredCoreInstanceBuilder::new(
+        configured_hosts_config(core_one_addr, outbound, domain),
+        FirstAddress,
+        platform_one,
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    let prepared_two = ConfiguredCoreInstanceBuilder::new(
+        configured_hosts_config(core_two_addr, outbound, domain),
+        FirstAddress,
+        platform_two,
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    drop(core_one_reservation);
+    drop(core_two_reservation);
+    let core_one = prepared_one.start().unwrap();
+    let core_two = prepared_two.start().unwrap();
+
+    freedom_domain_exchange(core_one_addr, domain, target_one_addr.port());
+    target_one_worker.join().unwrap();
+    let report_one = core_one.shutdown().unwrap();
+
+    freedom_domain_exchange(core_two_addr, domain, target_two_addr.port());
+    target_two_worker.join().unwrap();
+    let report_two = core_two.shutdown().unwrap();
+
+    for report in [&report_one, &report_two] {
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(report.dispatcher().established(), 1);
+        let network = report.configured_network().unwrap();
+        assert_eq!(network.commands_admitted(), 1);
+        assert_eq!(network.lookups_succeeded(), 1);
+        assert_eq!(network.lookups_failed(), 0);
+        assert_eq!(network.udp_queries(), 0);
+        assert_eq!(report.platform().policy_calls(), 1);
+        assert_eq!(report.platform().connects_completed(), 1);
+    }
+    let descriptors_one = policy_one.descriptors();
+    let descriptors_two = policy_two.descriptors();
+    assert_eq!(descriptors_one.len(), 1);
+    assert_eq!(descriptors_two.len(), 1);
+    assert_eq!(descriptors_one[0].attempt_id(), 1);
+    assert_eq!(descriptors_two[0].attempt_id(), 1);
+    assert_eq!(
+        descriptors_one[0].purpose(),
+        PlatformNetworkPurpose::FreedomTcp
+    );
+    assert_eq!(
+        descriptors_two[0].purpose(),
+        PlatformNetworkPurpose::FreedomTcp
+    );
+    assert!(!Arc::ptr_eq(&report_one, &report_two));
+    drop(TcpListener::bind(core_one_addr).unwrap());
+    drop(TcpListener::bind(core_two_addr).unwrap());
+}
+
+#[test]
+fn core_shutdown_cancels_active_configured_dns_before_joining_sessions() {
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dns_addr = dns.local_addr().unwrap();
+    dns.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (query_seen_tx, query_seen_rx) = mpsc::sync_channel(1);
+    let dns_worker = thread::spawn(move || {
+        let mut query = [0_u8; 512];
+        let (length, _) = dns.recv_from(&mut query).unwrap();
+        query_seen_tx.send(length).unwrap();
+    });
+    let (socks_reservation, socks_addr) = dynamic_listener();
+    let recording = Arc::new(RecordingPolicy::default());
+    let coverage = PlatformNetworkCoverage::none()
+        .with(PlatformNetworkPurpose::DnsClassicUdp)
+        .with(PlatformNetworkPurpose::DnsTcp)
+        .with(PlatformNetworkPurpose::FreedomTcp);
+    let platform = PlatformNetwork::new(recording.clone(), coverage);
+    let config = configured_classic_at_config(
+        socks_addr,
+        r#"{"protocol":"freedom","tag":"direct","settings":{}}"#,
+        dns_addr,
+    );
+    let prepared = ConfiguredCoreInstanceBuilder::new(
+        config,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    drop(socks_reservation);
+    let core = prepared.start().unwrap();
+    let mut client = TcpStream::connect(core.listener_addrs()[0]).unwrap();
+    client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    client
+        .write_all(&domain_connect_request("pending-dns.test", 9))
+        .unwrap();
+    let mut method = [0_u8; 2];
+    client.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    assert!(query_seen_rx.recv_timeout(TEST_TIMEOUT).unwrap() > 0);
+    dns_worker.join().unwrap();
+
+    let shutdown_started = Instant::now();
+    let report = core.shutdown().unwrap();
+    let shutdown_elapsed = shutdown_started.elapsed();
+    let mut terminal = Vec::new();
+    client.read_to_end(&mut terminal).unwrap();
+
+    assert_eq!(terminal, [] as [u8; 0]);
+    assert!(
+        shutdown_elapsed < Duration::from_secs(1),
+        "{shutdown_elapsed:?}"
+    );
+    assert!(!report.shutdown_bound_exceeded(), "{report:?}");
+    let listener = report.listeners()[0].report().report();
+    assert_eq!(listener.cancelled(), 1, "{report:?}");
+    assert_eq!(listener.failed(), 0, "{report:?}");
+    assert_eq!(listener.pending(), 0);
+    assert_eq!(listener.active(), 0);
+    let network = report.configured_network().unwrap();
+    assert_eq!(network.commands_admitted(), 1);
+    assert_eq!(network.cancelled(), 1);
+    assert_eq!(network.timeouts(), 0);
+    assert_eq!(report.platform().sockets_created(), 1);
+    assert_eq!(report.platform().connects_completed(), 0);
+    let descriptors = recording.descriptors();
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(
+        descriptors[0].purpose(),
+        PlatformNetworkPurpose::DnsClassicUdp
+    );
+    drop(TcpListener::bind(socks_addr).unwrap());
+    drop(UdpSocket::bind(dns_addr).unwrap());
+}
+
+#[test]
+fn startup_cancellation_wakes_configured_vless_resolution_and_rolls_back() {
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dns_addr = dns.local_addr().unwrap();
+    dns.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (query_seen_tx, query_seen_rx) = mpsc::sync_channel(1);
+    let dns_worker = thread::spawn(move || {
+        let mut query = [0_u8; 512];
+        let (length, _) = dns.recv_from(&mut query).unwrap();
+        query_seen_tx.send(length).unwrap();
+    });
+    let (socks_reservation, socks_addr) = dynamic_listener();
+    let recording = Arc::new(RecordingPolicy::default());
+    let coverage = PlatformNetworkCoverage::none()
+        .with(PlatformNetworkPurpose::DnsClassicUdp)
+        .with(PlatformNetworkPurpose::DnsTcp)
+        .with(PlatformNetworkPurpose::RealityTcp);
+    let platform = PlatformNetwork::new(recording.clone(), coverage);
+    let outbound = vless_outbound("pending-reality.test");
+    let config = configured_classic_at_config(socks_addr, &outbound, dns_addr);
+    let prepared = ConfiguredCoreInstanceBuilder::new(
+        config,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_vless_client(vless_client_config())
+    .prepare()
+    .unwrap();
+    let control = prepared.control();
+    let starter = thread::spawn(move || prepared.start());
+    assert!(query_seen_rx.recv_timeout(TEST_TIMEOUT).unwrap() > 0);
+    dns_worker.join().unwrap();
+
+    control.request_shutdown();
+    let error = starter.join().unwrap().unwrap_err();
+    let report = control.wait().unwrap();
+
+    assert_eq!(error.failure(), CoreStartFailure::Cancelled);
+    assert!(Arc::ptr_eq(error.report(), &report));
+    assert_eq!(
+        report.terminal_state(),
+        CoreLifecycleState::StartFailedRolledBack
+    );
+    assert!(report.listeners().is_empty(), "{report:?}");
+    assert!(report.vless_endpoints().is_empty(), "{report:?}");
+    let network = report.configured_network().unwrap();
+    assert_eq!(network.commands_admitted(), 1);
+    assert_eq!(network.cancelled(), 1);
+    assert_eq!(network.timeouts(), 0);
+    assert!(report.cleanup_failures().is_empty(), "{report:?}");
+    assert_eq!(report.platform().sockets_created(), 1);
+    assert_eq!(report.platform().connects_completed(), 0);
+    let descriptors = recording.descriptors();
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(
+        descriptors[0].purpose(),
+        PlatformNetworkPurpose::DnsClassicUdp
+    );
+    drop(socks_reservation);
+    drop(TcpListener::bind(socks_addr).unwrap());
+    drop(UdpSocket::bind(dns_addr).unwrap());
+}
+
+#[test]
+fn startup_shutdown_duration_begins_at_the_starting_phase_request() {
+    let (reservation, listener) = dynamic_listener();
+    drop(reservation);
+    let config = config_with_outbound(
+        &[listener],
+        &["local"],
+        &vless_outbound("gated-reality.test"),
+        None,
+    );
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::RealityTcp),
+    );
+    let prepared = CoreInstanceBuilder::new(
+        config,
+        GatedResolver {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+        FirstAddress,
+        platform,
+        core_policy(),
+    )
+    .with_vless_client(vless_client_config())
+    .prepare()
+    .unwrap();
+    let control = prepared.control();
+    let starter = thread::spawn(move || prepared.start());
+    entered.wait();
+
+    control.request_shutdown();
+    thread::sleep(Duration::from_millis(150));
+    release.wait();
+
+    let error = starter.join().unwrap().unwrap_err();
+    assert_eq!(error.failure(), CoreStartFailure::Cancelled);
+    let report = control.wait().unwrap();
+    assert!(Arc::ptr_eq(error.report(), &report));
+    assert!(
+        report.shutdown_duration() >= Duration::from_millis(125),
+        "startup rollback duration omitted time after the shutdown request: {report:?}"
+    );
+    assert!(report.cleanup_failures().is_empty(), "{report:?}");
+    drop(TcpListener::bind(listener).unwrap());
+}
+
+#[test]
+fn vless_startup_resolver_panic_is_typed_and_rolls_back() {
+    let (reservation, listener) = dynamic_listener();
+    drop(reservation);
+    let config = config_with_outbound(
+        &[listener],
+        &["local"],
+        &vless_outbound("panic-reality.test"),
+        None,
+    );
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::RealityTcp),
+    );
+    let prepared = CoreInstanceBuilder::new(
+        config,
+        PanickingResolver,
+        FirstAddress,
+        platform,
+        core_policy(),
+    )
+    .with_vless_client(vless_client_config())
+    .prepare()
+    .unwrap();
+    let control = prepared.control();
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| prepared.start()));
+
+    assert!(outcome.is_ok(), "startup leaked an injected resolver panic");
+    let error = outcome.unwrap().unwrap_err();
+    assert_eq!(
+        error.failure(),
+        CoreStartFailure::VlessEndpoint {
+            outbound_index: 0,
+            failure: CoreVlessEndpointStartFailure::Internal,
+        }
+    );
+    let report = control.wait().unwrap();
+    assert!(Arc::ptr_eq(error.report(), &report));
+    assert_eq!(
+        report.terminal_state(),
+        CoreLifecycleState::StartFailedRolledBack
+    );
+    assert!(report.vless_endpoints().is_empty(), "{report:?}");
+    assert!(report.listeners().is_empty(), "{report:?}");
+    assert!(report.cleanup_failures().is_empty(), "{report:?}");
+    drop(TcpListener::bind(listener).unwrap());
+}
+
+#[test]
+fn configured_dns_owner_rolls_back_after_listener_bind_failure() {
+    let (reservation, listener) = dynamic_listener();
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let prepared = ConfiguredCoreInstanceBuilder::new(
+        configured_hosts_config(
+            listener,
+            r#"{"protocol":"blackhole","tag":"blocked"}"#,
+            "unused.test",
+        ),
+        FirstAddress,
+        platform,
+        core_policy(),
+    )
+    .prepare()
+    .unwrap();
+    let control = prepared.control();
+
+    let error = prepared.start().unwrap_err();
+
+    assert!(matches!(
+        error.failure(),
+        CoreStartFailure::ListenerBind {
+            inbound_index: 0,
+            source: super::SocksListenerBindError::Bind { .. },
+        }
+    ));
+    let report = control.wait().unwrap();
+    assert!(Arc::ptr_eq(error.report(), &report));
+    assert_eq!(
+        report.terminal_state(),
+        CoreLifecycleState::StartFailedRolledBack
+    );
+    assert!(report.listeners().is_empty(), "{report:?}");
+    let network = report.configured_network().unwrap();
+    assert_eq!(network.commands_admitted(), 0);
+    assert_eq!(network.commands_rejected(), 0);
+    assert!(report.cleanup_failures().is_empty(), "{report:?}");
+    assert_eq!(report.platform().sockets_created(), 0);
+    drop(reservation);
+    drop(TcpListener::bind(listener).unwrap());
+}
+
+#[test]
+fn vless_endpoint_prepares_before_effects_and_shuts_down_after_listeners() {
+    let (reservation, listener) = dynamic_listener();
+    let covered = PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::RealityTcp);
+    let recording = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(recording.clone(), covered);
+
+    assert_eq!(
+        prepare(vless_config(listener), platform.clone()).unwrap_err(),
+        CorePrepareError::VlessClientConfigUnavailable
+    );
+    let uncovered = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    assert!(matches!(
+        CoreInstanceBuilder::new(
+            vless_config(listener),
+            NeverResolver,
+            FirstAddress,
+            uncovered.clone(),
+            core_policy(),
+        )
+        .with_vless_client(vless_client_config())
+        .prepare(),
+        Err(CorePrepareError::VlessEndpoint {
+            outbound_index: 0,
+            failure: super::CoreVlessEndpointPrepareFailure::PlatformCoverage,
+        })
+    ));
+    assert_eq!(uncovered.report().sockets_created(), 0);
+
+    let prepared = CoreInstanceBuilder::new(
+        vless_config(listener),
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_vless_client(vless_client_config())
+    .prepare()
+    .unwrap();
+    assert_eq!(platform.report().sockets_created(), 0);
+    drop(reservation);
+    let instance = prepared.start().unwrap();
+    assert_eq!(platform.report().sockets_created(), 0);
+    let report = instance.shutdown().unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.vless_endpoints().len(), 1);
+    assert_eq!(report.vless_endpoints()[0].outbound_index(), 0);
+    assert_eq!(
+        report.vless_endpoints()[0]
+            .report()
+            .parent_workers_remaining(),
+        0
+    );
+    assert!(
+        recording.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        recording.descriptors()
+    );
+}
+
+#[test]
+fn vless_endpoint_rolls_back_when_listener_bind_fails() {
+    let (reservation, listener) = dynamic_listener();
+    let covered = PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::RealityTcp);
+    let recording = Arc::new(RecordingPolicy::default());
+    let platform = PlatformNetwork::new(recording.clone(), covered);
+    let prepared = CoreInstanceBuilder::new(
+        vless_config(listener),
+        NeverResolver,
+        FirstAddress,
+        platform.clone(),
+        core_policy(),
+    )
+    .with_vless_client(vless_client_config())
+    .prepare()
+    .unwrap();
+    let control = prepared.control();
+
+    let error = prepared.start().unwrap_err();
+
+    assert!(matches!(
+        error.failure(),
+        CoreStartFailure::ListenerBind {
+            inbound_index: 0,
+            source: super::SocksListenerBindError::Bind { .. },
+        }
+    ));
+    let report = control.wait().unwrap();
+    assert!(Arc::ptr_eq(error.report(), &report));
+    assert_eq!(
+        report.terminal_state(),
+        CoreLifecycleState::StartFailedRolledBack
+    );
+    assert!(report.listeners().is_empty(), "{report:?}");
+    assert_eq!(report.vless_endpoints().len(), 1);
+    let endpoint = report.vless_endpoints()[0];
+    assert_eq!(endpoint.outbound_index(), 0);
+    assert_eq!(endpoint.report().sessions_aborted(), 0);
+    assert_eq!(endpoint.report().parent_workers_observed(), 0);
+    assert_eq!(endpoint.report().parent_workers_remaining(), 0);
+    assert_eq!(endpoint.report().worker_join_error(), None);
+    assert!(report.cleanup_failures().is_empty(), "{report:?}");
+    assert_eq!(report.platform().sockets_created(), 0);
+    assert!(
+        recording.descriptors().is_empty(),
+        "expected no descriptors, got: {:?}",
+        recording.descriptors()
+    );
+    assert_eq!(
+        control.status().state(),
+        CoreLifecycleState::StartFailedRolledBack
+    );
+
+    drop(reservation);
+    drop(TcpListener::bind(listener).unwrap());
+}
+
+#[test]
+fn bind_conflict_rolls_back_every_socket_and_caches_the_start_report() {
+    let (first_reservation, first) = dynamic_listener();
+    let (second_reservation, second) = dynamic_listener();
+    drop(first_reservation);
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let prepared = prepare(
+        blackhole_config(&[first, second], &["one", "two"]),
+        platform,
+    )
+    .unwrap();
+    let control = prepared.control();
+    let error = prepared.start().unwrap_err();
+    assert!(matches!(
+        error.failure(),
+        CoreStartFailure::ListenerBind {
+            inbound_index: 1,
+            source: super::SocksListenerBindError::Bind { .. },
+        }
+    ));
+    let waited = control.wait().unwrap();
+    assert!(Arc::ptr_eq(error.report(), &waited));
+    assert_eq!(
+        waited.terminal_state(),
+        CoreLifecycleState::StartFailedRolledBack
+    );
+    assert!(waited.listeners().is_empty(), "{waited:?}");
+    assert_eq!(waited.platform().sockets_created(), 0);
+    assert_eq!(waited.cleanup_failures(), []);
+    assert_eq!(
+        control.status().state(),
+        CoreLifecycleState::StartFailedRolledBack
+    );
+
+    let rebound = TcpListener::bind(first).unwrap();
+    drop(rebound);
+    drop(second_reservation);
+}
+
+#[test]
+fn supervisor_spawn_failure_joins_started_listener_before_returning() {
+    let (reservation, address) = dynamic_listener();
+    drop(reservation);
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let prepared = prepare(blackhole_config(&[address], &["one"]), platform).unwrap();
+    let control = prepared.control();
+    let error = prepared.start_with(&FailingSupervisorSpawner).unwrap_err();
+    assert_eq!(
+        error.failure(),
+        CoreStartFailure::SupervisorThread {
+            kind: std::io::ErrorKind::Other,
+        }
+    );
+    let report = control.wait().unwrap();
+    assert!(Arc::ptr_eq(error.report(), &report));
+    assert_eq!(report.listeners().len(), 1);
+    let listener = report.listeners()[0].report();
+    assert_eq!(
+        listener.termination(),
+        super::SocksListenerTermination::ShutdownRequested
+    );
+    assert_eq!(listener.report().pending(), 0);
+    assert_eq!(listener.report().active(), 0);
+    assert!(report.cleanup_failures().is_empty(), "{report:?}");
+    let rebound = TcpListener::bind(address).unwrap();
+    drop(rebound);
+}
+
+#[test]
+fn shutdown_before_start_is_sticky_and_creates_no_listener() {
+    let (reservation, address) = dynamic_listener();
+    drop(reservation);
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let prepared = prepare(blackhole_config(&[address], &["one"]), platform).unwrap();
+    let control = prepared.control();
+    control.request_shutdown();
+    assert!(control.status().shutdown_requested());
+    let error = prepared.start().unwrap_err();
+    assert_eq!(error.failure(), CoreStartFailure::Cancelled);
+    let report = control.wait().unwrap();
+    assert!(Arc::ptr_eq(error.report(), &report));
+    assert!(report.listeners().is_empty(), "{report:?}");
+    let rebound = TcpListener::bind(address).unwrap();
+    drop(rebound);
+}
+
+#[test]
+fn shutdown_racing_starting_publishes_then_stops_the_complete_instance() {
+    let (reservation, address) = dynamic_listener();
+    drop(reservation);
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let prepared = prepare(blackhole_config(&[address], &["one"]), platform).unwrap();
+    let control = prepared.control();
+    let instance = prepared
+        .start_with(&CancellingSupervisorSpawner {
+            control: control.clone(),
+        })
+        .unwrap();
+    assert!(control.status().shutdown_requested());
+    assert!(matches!(
+        control.status().state(),
+        CoreLifecycleState::Stopping | CoreLifecycleState::Stopped
+    ));
+    let report = instance.wait().unwrap();
+    let control_report = control.wait().unwrap();
+    assert!(Arc::ptr_eq(&report, &control_report));
+    assert_eq!(report.terminal_state(), CoreLifecycleState::Stopped);
+    assert_eq!(report.start_failure(), None);
+    assert_eq!(report.listeners().len(), 1);
+    assert!(report.is_clean());
+    drop(TcpListener::bind(address).unwrap());
+}
+
+#[test]
+fn prepared_owner_drop_wakes_waiters_without_starting_shutdown() {
+    let (reservation, address) = dynamic_listener();
+    drop(reservation);
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let prepared = prepare(blackhole_config(&[address], &["one"]), platform).unwrap();
+    let control = prepared.control();
+    drop(prepared);
+    assert_eq!(control.wait(), Err(CoreWaitError::OwnerDroppedBeforeStart));
+    assert_eq!(control.status().state(), CoreLifecycleState::Prepared);
+}
+
+#[test]
+fn running_owner_drop_requests_shutdown_joins_and_wakes_controls() {
+    let (reservation, address) = dynamic_listener();
+    drop(reservation);
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let instance = prepare(blackhole_config(&[address], &["one"]), platform)
+        .unwrap()
+        .start()
+        .unwrap();
+    let control = instance.control();
+    blackhole_exchange(address);
+
+    drop(instance);
+
+    let first = control.wait().unwrap();
+    let second = control.wait().unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.terminal_state(), CoreLifecycleState::Stopped);
+    assert_eq!(first.listeners().len(), 1);
+    assert_eq!(first.listeners()[0].report().report().active(), 0);
+    assert!(first.is_clean());
+    drop(TcpListener::bind(address).unwrap());
+}
+
+#[test]
+fn two_listeners_publish_together_and_concurrent_waiters_share_one_report() {
+    let (first_reservation, first) = dynamic_listener();
+    let (second_reservation, second) = dynamic_listener();
+    drop(first_reservation);
+    drop(second_reservation);
+    let platform = PlatformNetwork::new(
+        Arc::new(RecordingPolicy::default()),
+        PlatformNetworkCoverage::none(),
+    );
+    let prepared = prepare(
+        blackhole_config(&[first, second], &["one", "two"]),
+        platform,
+    )
+    .unwrap();
+    assert_eq!(prepared.listener_addrs(), &[first, second]);
+    let instance = prepared.start().unwrap();
+    assert_eq!(instance.status().state(), CoreLifecycleState::Running);
+    assert_eq!(instance.listener_addrs(), &[first, second]);
+    blackhole_exchange(first);
+    blackhole_exchange(second);
+
+    let barrier = Arc::new(Barrier::new(7));
+    let mut waiters = Vec::new();
+    for _ in 0..6 {
+        let control = instance.control();
+        let barrier = Arc::clone(&barrier);
+        waiters.push(thread::spawn(move || {
+            barrier.wait();
+            control.shutdown_and_wait().unwrap()
+        }));
+    }
+    barrier.wait();
+    let reports = waiters
+        .into_iter()
+        .map(|waiter| waiter.join().unwrap())
+        .collect::<Vec<_>>();
+    let owner_report = instance.wait().unwrap();
+    for report in &reports {
+        assert!(Arc::ptr_eq(report, &owner_report));
+    }
+    assert_eq!(owner_report.terminal_state(), CoreLifecycleState::Stopped);
+    assert_eq!(owner_report.listeners().len(), 2);
+    assert_eq!(owner_report.dispatcher().blocked(), 2);
+    assert!(owner_report.is_clean());
+    for listener in owner_report.listeners() {
+        let counters = listener.report().report();
+        assert_eq!(counters.blocked(), 1);
+        assert_eq!(counters.pending(), 0);
+        assert_eq!(counters.active(), 0);
+    }
+    drop(TcpListener::bind(first).unwrap());
+    drop(TcpListener::bind(second).unwrap());
+}
+
+#[test]
+fn freedom_core_preserves_immediate_downlink_after_repeated_clean_uplink_eof() {
+    const CONNECTIONS: usize = 32;
+
+    let (core_reservation, core_addr) = dynamic_listener();
+    let (target, target_addr) = dynamic_listener();
+    drop(core_reservation);
+    let target_worker = thread::spawn(move || {
+        for _ in 0..CONNECTIONS {
+            let (mut stream, _) = target.accept().unwrap();
+            stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+            let mut payload = Vec::new();
+            stream.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, b"ping");
+            stream.write_all(b"pong").unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+        }
+    });
+
+    let coverage = PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp);
+    let platform = PlatformNetwork::new(Arc::new(RecordingPolicy::default()), coverage);
+    let core = prepare(direct_config(&[core_addr], &["direct"]), platform)
+        .unwrap()
+        .start()
+        .unwrap();
+
+    for _ in 0..CONNECTIONS {
+        freedom_exchange(core_addr, target_addr);
+    }
+    target_worker.join().unwrap();
+    let report = core.shutdown().unwrap();
+
+    assert_eq!(report.dispatcher().established(), CONNECTIONS);
+    assert_eq!(report.dispatcher().failed(), 0);
+    assert_eq!(report.platform().connects_completed(), CONNECTIONS);
+    assert!(report.is_clean(), "{report:?}");
+    drop(TcpListener::bind(core_addr).unwrap());
+    drop(TcpListener::bind(target_addr).unwrap());
+}
+
+#[test]
+fn two_core_instances_isolate_policy_attempts_and_freedom_sessions() {
+    let (core_one_reservation, core_one_addr) = dynamic_listener();
+    let (core_two_reservation, core_two_addr) = dynamic_listener();
+    let (target_one, target_one_addr) = dynamic_listener();
+    let (target_two, target_two_addr) = dynamic_listener();
+    drop(core_one_reservation);
+    drop(core_two_reservation);
+    let target_one_worker = spawn_target(target_one);
+    let target_two_worker = spawn_target(target_two);
+
+    let policy_one = Arc::new(RecordingPolicy::default());
+    let policy_two = Arc::new(RecordingPolicy::default());
+    let coverage = PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp);
+    let platform_one = PlatformNetwork::new(policy_one.clone(), coverage);
+    let platform_two = PlatformNetwork::new(policy_two.clone(), coverage);
+    let core_one = prepare(direct_config(&[core_one_addr], &["one"]), platform_one)
+        .unwrap()
+        .start()
+        .unwrap();
+    let core_two = prepare(direct_config(&[core_two_addr], &["two"]), platform_two)
+        .unwrap()
+        .start()
+        .unwrap();
+
+    freedom_exchange(core_one_addr, target_one_addr);
+    freedom_exchange(core_two_addr, target_two_addr);
+    target_one_worker.join().unwrap();
+    target_two_worker.join().unwrap();
+    let report_one = core_one.shutdown().unwrap();
+    let report_two = core_two.shutdown().unwrap();
+
+    assert_eq!(report_one.dispatcher().established(), 1);
+    assert_eq!(report_two.dispatcher().established(), 1);
+    assert_eq!(report_one.platform().policy_calls(), 1);
+    assert_eq!(report_two.platform().policy_calls(), 1);
+    assert_eq!(report_one.platform().connects_completed(), 1);
+    assert_eq!(report_two.platform().connects_completed(), 1);
+    let descriptors_one = policy_one.descriptors();
+    let descriptors_two = policy_two.descriptors();
+    assert_eq!(descriptors_one.len(), 1);
+    assert_eq!(descriptors_two.len(), 1);
+    assert_eq!(descriptors_one[0].attempt_id(), 1);
+    assert_eq!(descriptors_two[0].attempt_id(), 1);
+    assert_eq!(
+        descriptors_one[0].purpose(),
+        PlatformNetworkPurpose::FreedomTcp
+    );
+    assert_eq!(
+        descriptors_two[0].purpose(),
+        PlatformNetworkPurpose::FreedomTcp
+    );
+    assert!(!Arc::ptr_eq(&report_one, &report_two));
+    drop(TcpListener::bind(core_one_addr).unwrap());
+    drop(TcpListener::bind(core_two_addr).unwrap());
+}
+
+#[test]
+fn windows_tun_teardown_allowance_extends_default_bound_and_preserves_higher_custom_bound() {
+    let json = r#"{
+        "general": { "schema": { "major": 1, "minor": 0 }, "lifecycle": { "shutdownDrainSecs": 5 } },
+        "inbound": [{ "tag": "tun-in", "protocol": "tun", "settings": { "address": ["172.19.0.1/30"] } }],
+        "dns": {
+            "resolvers": [{ "tag": "h", "type": "hosts", "settings": { "entries": { "b1.test": ["127.0.0.1"] } } }],
+            "final": "h"
+        },
+        "outbound": [{ "tag": "direct", "protocol": "direct" }],
+        "route": { "final": "direct" }
+    }"#;
+    let config = weneed_config_adapter::load_core_config_json(json).unwrap();
+    let default_policy = CoreHostPolicy::new(
+        16,
+        listener_policy(),
+        TEST_POLL,
+        TEST_POLL,
+        Duration::from_secs(15),
+    )
+    .unwrap()
+    .with_config_limits(&config)
+    .with_windows_tun_teardown_allowance();
+    assert_eq!(default_policy.shutdown_drain(), Some(Duration::from_secs(5)));
+    assert_eq!(default_policy.shutdown_timeout(), Duration::from_secs(35));
+
+    let custom_policy = CoreHostPolicy::new(
+        16,
+        listener_policy(),
+        TEST_POLL,
+        TEST_POLL,
+        Duration::from_secs(60),
+    )
+    .unwrap()
+    .with_config_limits(&config)
+    .with_windows_tun_teardown_allowance();
+    assert_eq!(custom_policy.shutdown_timeout(), Duration::from_secs(60));
+
+    let with_startup = r#"{
+        "general": {
+            "schema": { "major": 1, "minor": 0 },
+            "lifecycle": { "startupTimeoutSecs": 7, "shutdownDrainSecs": 5 }
+        },
+        "inbound": [{
+            "tag": "socks",
+            "protocol": "socks",
+            "listen": { "address": "127.0.0.1", "port": 1080 },
+            "settings": { "versions": ["5"], "udpRelay": false }
+        }],
+        "outbound": [{ "tag": "direct", "protocol": "direct" }],
+        "route": { "final": "direct" }
+    }"#;
+    let with_startup_cfg = weneed_config_adapter::load_core_config_json(with_startup).unwrap();
+    let policy_st = custom_policy.with_config_limits(&with_startup_cfg);
+    assert_eq!(policy_st.startup_timeout(), Some(Duration::from_secs(7)));
+}
+
+#[test]
+fn startup_timeout_secs_aborts_slow_startup() {
+    struct SlowStartupSource;
+    impl crate::NetworkSource for SlowStartupSource {
+        fn snapshot(&self) -> Result<NetworkSourceSnapshot, crate::NetworkSourceError> {
+            Ok(NetworkSourceSnapshot {
+                source_epoch: 1,
+                accepted_sequence: 1,
+                default_ipv4: Some(PathId(1)),
+                paths: vec![NetworkPath::new(PathId(1), None)],
+                resolver_view: 1,
+            })
+        }
+
+        fn stop(&self) {}
+    }
+    impl crate::NetworkChangeSource for SlowStartupSource {
+        fn register(
+            &self,
+            _notifier: crate::NetworkChangeNotifier,
+        ) -> Result<(), crate::NetworkSourceError> {
+            thread::sleep(Duration::from_millis(220));
+            Ok(())
+        }
+
+        fn reconcile(
+            &self,
+            _require_complete: bool,
+        ) -> Result<NetworkSourceSnapshot, crate::NetworkSourceError> {
+            self.snapshot()
+        }
+
+        fn pending_registrations(&self) -> usize {
+            0
+        }
+    }
+
+    let listener_sock = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener_sock.local_addr().unwrap().port();
+    drop(listener_sock);
+    let config = parse_core_config_json(&format!(
+        r#"{{
+            "inbounds":[{{"tag":"local","protocol":"socks","listen":"127.0.0.1","port":{port},"settings":{{"udp":false}}}}],
+            "outbounds":[{{"tag":"direct","protocol":"freedom"}}]
+        }}"#
+    ))
+    .unwrap();
+    let poll = Duration::from_millis(10);
+    let handshake = SocksHandshakePolicy::new(Duration::from_secs(2), poll).unwrap();
+    let session = SocksSessionPolicy::new(handshake, Duration::from_secs(3), poll).unwrap();
+    let listener =
+        SocksListenerPolicy::new(16, 16, poll, Duration::from_secs(6), session).unwrap();
+    let policy = CoreHostPolicy::new(8, listener, poll, poll, Duration::from_secs(10))
+        .unwrap()
+        .with_startup_timeout(Some(Duration::from_millis(50)));
+    let platform = PlatformNetwork::new(
+        Arc::new(crate::AllowAllSocketPolicy),
+        PlatformNetworkCoverage::all(),
+    );
+    let prepared = CoreInstanceBuilder::new(
+        config,
+        NeverResolver,
+        FirstAddress,
+        platform,
+        policy,
+    )
+    .with_network_notifications(Arc::new(SlowStartupSource))
+    .prepare()
+    .unwrap();
+    let err = prepared.start().unwrap_err();
+    assert_eq!(
+        err.failure(),
+        CoreStartFailure::StartupTimeout {
+            timeout: Duration::from_millis(50),
+        }
+    );
+    assert_eq!(
+        err.report().start_failure(),
+        Some(CoreStartFailure::StartupTimeout {
+            timeout: Duration::from_millis(50),
+        })
+    );
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end shutdownDrainSecs grace window and immediate zero-drain teardown test"
+)]
+fn shutdown_drain_secs_rejects_new_connections_and_drains_inflight_sessions() {
+    use std::io::{self, Read as _, Write as _};
+    use std::net::TcpStream;
+    use std::sync::atomic::Ordering;
+    use crate::CoreInstance;
+
+    let echo_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let echo_stop_bg = Arc::clone(&echo_stop);
+    let echo_thread = thread::spawn(move || {
+        echo_listener.set_nonblocking(true).unwrap();
+        let mut workers = Vec::new();
+        while !echo_stop_bg.load(Ordering::Acquire) {
+            match echo_listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                    workers.push(thread::spawn(move || {
+                        let mut buf = [0u8; 256];
+                        while let Ok(n) = s.read(&mut buf) {
+                            if n == 0 || s.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let reserve_port = || -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+
+    let start_native_core = |drain_secs: u64| -> (CoreInstance, SocketAddr, SocketAddr) {
+        let api_port = reserve_port();
+        let socks_port = reserve_port();
+        let cfg_json = serde_json::json!({
+            "general": {
+                "schema": {"major": 1, "minor": 0},
+                "lifecycle": {"startupTimeoutSecs": 10, "shutdownDrainSecs": drain_secs},
+                "api": {
+                    "enabled": true,
+                    "secret": "drain-test-secret-0123456789abcdef",
+                    "listen": [{"address": "127.0.0.1", "port": api_port, "protocols": ["weneedHttp"]}]
+                }
+            },
+            "dns": {
+                "resolvers": [{"tag": "h", "type": "hosts", "settings": {"entries": {}}}],
+                "final": "h"
+            },
+            "inbound": [{
+                "tag": "socks-in",
+                "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": socks_port},
+                "settings": {"versions": ["5"], "udpRelay": false}
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let config = weneed_config_adapter::load_core_config_json(&cfg_json.to_string()).unwrap();
+        let poll = Duration::from_millis(5);
+        let handshake = SocksHandshakePolicy::new(Duration::from_secs(3), poll).unwrap();
+        let session = SocksSessionPolicy::new(handshake, Duration::from_secs(5), poll).unwrap();
+        let listener =
+            SocksListenerPolicy::new(16, 16, poll, Duration::from_secs(5), session).unwrap();
+        let policy = CoreHostPolicy::new(8, listener, poll, poll, Duration::from_secs(10))
+            .unwrap()
+            .with_config_limits(&config);
+        let platform = PlatformNetwork::new(
+            Arc::new(crate::AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
+        let instance = crate::ConfiguredCoreInstanceBuilder::new(
+            config,
+            FirstAddress,
+            platform,
+            policy,
+        )
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
+        .prepare()
+        .unwrap()
+        .start()
+        .unwrap();
+        let socks_addr = instance.listener_addrs()[0];
+        let api_addr = instance.api_listener_addrs()[0];
+        (instance, socks_addr, api_addr)
+    };
+
+    let open_socks5 = |socks_addr: SocketAddr| -> TcpStream {
+        let mut s = TcpStream::connect(socks_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut greeting = [0u8; 2];
+        s.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x00);
+        s
+    };
+
+    // 1. With shutdownDrainSecs = 2: new connections are rejected immediately while the active
+    //    session finishes transferring data cleanly during the drain window, and shutdown returns
+    //    promptly once the active session closes.
+    let (core, socks_addr, api_addr) = start_native_core(2);
+    let mut active = open_socks5(socks_addr);
+    active.write_all(b"before-stop").unwrap();
+    let mut buf = [0u8; 11];
+    active.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"before-stop");
+
+    let shutdown_started = Instant::now();
+    let shutdown_thread = thread::spawn(move || core.shutdown().unwrap());
+
+    // Wait until new connections to BOTH SOCKS and API listeners are rejected.
+    let stop_accept_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < stop_accept_deadline {
+        let socks_refused = TcpStream::connect_timeout(&socks_addr, Duration::from_millis(50)).is_err();
+        let api_refused = TcpStream::connect_timeout(&api_addr, Duration::from_millis(50)).is_err();
+        if socks_refused && api_refused {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        TcpStream::connect_timeout(&socks_addr, Duration::from_millis(50)).is_err(),
+        "SOCKS listener must stop accepting new connections during shutdownDrainSecs"
+    );
+    assert!(
+        TcpStream::connect_timeout(&api_addr, Duration::from_millis(50)).is_err(),
+        "API listener must stop accepting new connections during shutdownDrainSecs"
+    );
+
+    // Existing active session must still work cleanly during the grace period!
+    thread::sleep(Duration::from_millis(120));
+    active.write_all(b"during-drain").unwrap();
+    let mut buf2 = [0u8; 12];
+    active.read_exact(&mut buf2).unwrap();
+    assert_eq!(&buf2, b"during-drain");
+    drop(active);
+
+    let report = shutdown_thread.join().unwrap();
+    assert_eq!(report.terminal_state(), CoreLifecycleState::Stopped);
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(1500),
+        "shutdown should finish promptly once active session drains (elapsed={:?})",
+        shutdown_started.elapsed()
+    );
+
+    // 2. With shutdownDrainSecs = 0: active session is cancelled immediately without waiting.
+    let (core0, zero_drain_socks_addr, _) = start_native_core(0);
+    let mut active0 = open_socks5(zero_drain_socks_addr);
+    active0.write_all(b"zero").unwrap();
+    let mut b0 = [0u8; 4];
+    active0.read_exact(&mut b0).unwrap();
+    assert_eq!(&b0, b"zero");
+
+    let zero_started = Instant::now();
+    let report0 = core0.shutdown().unwrap();
+    assert_eq!(report0.terminal_state(), CoreLifecycleState::Stopped);
+    assert!(
+        zero_started.elapsed() < Duration::from_millis(1000),
+        "shutdownDrainSecs=0 must cancel active sessions without waiting (elapsed={:?})",
+        zero_started.elapsed()
+    );
+    let mut trailing = [0u8; 4];
+    let after_zero = active0.read(&mut trailing);
+    assert!(
+        matches!(after_zero, Ok(0) | Err(_)),
+        "active session must be torn down immediately on shutdownDrainSecs=0: {after_zero:?}"
+    );
+
+    echo_stop.store(true, Ordering::Release);
+    let _ = echo_thread.join();
+}

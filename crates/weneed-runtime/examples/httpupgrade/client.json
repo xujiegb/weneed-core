@@ -1,0 +1,17 @@
+{
+  "inbounds": [{
+    "tag": "local-socks", "listen": "127.0.0.1", "port": 26110,
+    "protocol": "socks", "settings": {"auth": "noauth"}
+  }],
+  "outbounds": [{
+    "tag": "upgrade", "protocol": "vless",
+    "settings": {
+      "address": "127.0.0.1", "port": 26111,
+      "id": "00000000-3412-4000-8000-000000000001", "encryption": "none"
+    },
+    "streamSettings": {
+      "network": "httpupgrade",
+      "httpupgradeSettings": {"host": "upgrade.test", "path": "/vless-upgrade"}
+    }
+  }]
+}

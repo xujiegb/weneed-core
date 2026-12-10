@@ -1,0 +1,24 @@
+{
+  "inbounds": [{
+    "tag": "socks",
+    "listen": "127.0.0.1",
+    "port": 18681,
+    "protocol": "socks",
+    "settings": {"auth": "noauth"}
+  }],
+  "outbounds": [{
+    "tag": "ws",
+    "protocol": "vless",
+    "settings": {
+      "address": "127.0.0.1",
+      "port": 18680,
+      "id": "00000000-0000-0000-0000-000000000001",
+      "encryption": "none"
+    },
+    "streamSettings": {
+      "network": "websocket",
+      "security": "none",
+      "wsSettings": {"path": "/ws-example?ed=2048", "host": "ws.local.test", "heartbeatPeriod": 1}
+    }
+  }]
+}

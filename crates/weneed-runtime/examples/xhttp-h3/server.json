@@ -1,0 +1,33 @@
+{
+  "inbounds": [
+    {
+      "tag": "xhttp-h3",
+      "listen": "127.0.0.1",
+      "port": 18753,
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "clients": [{"id": "00000000-0000-4000-8000-000000000007"}]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": ["h3"],
+          "certificates": [{
+            "certificateFile": "D:/certificates/leaf.pem",
+            "keyFile": "D:/certificates/leaf-pkcs8.pem"
+          }]
+        },
+        "xhttpSettings": {"host": "edge.example", "path": "/xhttp/", "mode": "auto"}
+      }
+    }
+  ],
+  "outbounds": [
+    {"tag": "blocked", "protocol": "blackhole"},
+    {"tag": "loopback", "protocol": "freedom", "sendThrough": "127.0.0.1"}
+  ],
+  "routing": {
+    "rules": [{"type": "field", "ip": ["127.0.0.1/32"], "outboundTag": "loopback"}]
+  }
+}

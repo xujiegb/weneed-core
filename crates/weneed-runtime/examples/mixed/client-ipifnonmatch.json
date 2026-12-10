@@ -1,0 +1,107 @@
+{
+  "inbounds": [
+    {
+      "tag": "local-socks",
+      "listen": "127.0.0.1",
+      "settings": {
+        "auth": "noauth"
+      },
+      "protocol": "socks",
+      "port": 10890
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "blocked",
+      "protocol": "blackhole"
+    },
+    {
+      "tag": "direct",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      },
+      "protocol": "freedom"
+    },
+    {
+      "tag": "raw",
+      "streamSettings": {
+        "security": "none",
+        "network": "raw"
+      },
+      "settings": {
+        "port": 19091,
+        "address": "raw-node.mixed.invalid",
+        "id": "00000000-0000-0000-0000-000000000001",
+        "encryption": "none"
+      },
+      "protocol": "vless"
+    },
+    {
+      "tag": "grpc",
+      "streamSettings": {
+        "grpcSettings": {
+          "serviceName": "mixed-demo",
+          "multiMode": false
+        },
+        "security": "none",
+        "network": "grpc"
+      },
+      "settings": {
+        "port": 19092,
+        "address": "grpc-node.mixed.invalid",
+        "id": "00000000-0000-0000-0000-000000000001",
+        "encryption": "none"
+      },
+      "protocol": "vless"
+    }
+  ],
+  "dns": {
+    "hosts": {
+      "full:raw-node.mixed.invalid": "127.0.0.1",
+      "full:grpc-node.mixed.invalid": "127.0.0.1",
+      "full:direct.mixed.invalid": "127.0.0.1",
+      "full:resolved.mixed.invalid": "127.0.0.1"
+    },
+    "queryStrategy": "UseIPv4"
+  },
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "outboundTag": "blocked",
+        "domain": [
+          "full:blocked.mixed.invalid"
+        ],
+        "type": "field"
+      },
+      {
+        "outboundTag": "grpc",
+        "domain": [
+          "full:grpc-target.mixed.invalid"
+        ],
+        "type": "field"
+      },
+      {
+        "outboundTag": "raw",
+        "domain": [
+          "full:raw-target.mixed.invalid"
+        ],
+        "type": "field"
+      },
+      {
+        "outboundTag": "direct",
+        "domain": [
+          "full:direct.mixed.invalid"
+        ],
+        "type": "field"
+      },
+      {
+        "outboundTag": "direct",
+        "ip": [
+          "127.0.0.1/32"
+        ],
+        "type": "field"
+      }
+    ]
+  }
+}

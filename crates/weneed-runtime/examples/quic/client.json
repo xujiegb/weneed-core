@@ -1,0 +1,29 @@
+{
+  "inbounds": [{
+    "tag": "local-socks",
+    "listen": "127.0.0.1",
+    "port": 26410,
+    "protocol": "socks",
+    "settings": {"auth": "noauth"}
+  }],
+  "outbounds": [{
+    "tag": "vless-quic",
+    "protocol": "vless",
+    "settings": {
+      "address": "127.0.0.1",
+      "port": 26411,
+      "id": "00000000-0000-4000-8000-000000000621",
+      "encryption": "none"
+    },
+    "streamSettings": {
+      "network": "quic",
+      "security": "tls",
+      "tlsSettings": {
+        "serverName": "vless-quic.test",
+        "alpn": ["h2"],
+        "rootCertificates": ["C:/quic-test/ca.pem"]
+      },
+      "quicSettings": {"security": "none", "header": {"type": "none"}}
+    }
+  }]
+}

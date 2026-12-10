@@ -1,0 +1,19 @@
+{
+  "inbounds": [{
+    "tag": "ws-server",
+    "listen": "127.0.0.1",
+    "port": 18680,
+    "protocol": "vless",
+    "settings": {
+      "clients": [{"id": "00000000-0000-0000-0000-000000000001"}],
+      "decryption": "none"
+    },
+    "streamSettings": {
+      "network": "ws",
+      "security": "none",
+      "wsSettings": {"path": "/ws-example", "host": "ws.local.test", "heartbeatPeriod": 1}
+    }
+  }],
+  "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+  "dns": {"hosts": {"full:ws-example.test": "127.0.0.1"}}
+}

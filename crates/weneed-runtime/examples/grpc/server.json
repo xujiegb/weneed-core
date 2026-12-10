@@ -1,0 +1,16 @@
+{
+  "inbounds": [{
+    "tag": "grpc-server", "listen": "127.0.0.1", "port": 50051,
+    "protocol": "vless",
+    "settings": {"decryption": "none", "clients": [{"id": "00000000-0000-0000-0000-000000000001"}]},
+    "streamSettings": {"network": "grpc", "grpcSettings": {"serviceName": "local-demo"}}
+  }],
+  "outbounds": [
+    {"tag": "blocked", "protocol": "blackhole"},
+    {"tag": "direct", "protocol": "freedom"}
+  ],
+  "dns": {"hosts": {"full:grpc-demo.invalid": "127.0.0.1"}},
+  "routing": {"domainStrategy": "AsIs", "rules": [{
+    "type": "field", "domain": ["full:grpc-demo.invalid"], "outboundTag": "direct"
+  }]}
+}

@@ -1,0 +1,11 @@
+{
+  "inbounds": [{
+    "tag": "mkcp",
+    "listen": "127.0.0.1",
+    "port": 26300,
+    "protocol": "vless",
+    "settings": {"clients": [{"id": "00000000-0000-4000-8000-000000000001"}], "decryption": "none"},
+    "streamSettings": {"network": "kcp", "security": "none"}
+  }],
+  "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+}

@@ -1,0 +1,49 @@
+{
+  "inbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "00000000-0000-0000-0000-000000000001"
+          }
+        ]
+      },
+      "streamSettings": {
+        "security": "none",
+        "network": "raw"
+      },
+      "listen": "127.0.0.1",
+      "tag": "raw-server",
+      "port": 19091
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "blocked",
+      "protocol": "blackhole"
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ],
+  "dns": {
+    "hosts": {
+      "full:raw-target.mixed.invalid": "127.0.0.1"
+    }
+  },
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "outboundTag": "direct",
+        "domain": [
+          "full:raw-target.mixed.invalid"
+        ],
+        "type": "field"
+      }
+    ]
+  }
+}

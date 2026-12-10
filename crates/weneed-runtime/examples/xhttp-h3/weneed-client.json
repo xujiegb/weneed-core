@@ -1,0 +1,31 @@
+{
+  "inbounds": [{
+    "tag": "socks",
+    "listen": "127.0.0.1",
+    "port": 18754,
+    "protocol": "socks",
+    "settings": {"auth": "noauth"}
+  }],
+  "outbounds": [
+    {"tag": "blocked", "protocol": "blackhole"},
+    {
+      "tag": "xhttp-h3",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 18753,
+        "id": "00000000-0000-4000-8000-000000000007",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {"serverName": "edge.example", "alpn": ["h3"]},
+        "xhttpSettings": {"host": "edge.example", "path": "/xhttp/", "mode": "auto"}
+      }
+    }
+  ],
+  "routing": {
+    "rules": [{"type": "field", "ip": ["127.0.0.1/32"], "outboundTag": "xhttp-h3"}]
+  }
+}

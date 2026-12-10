@@ -1,0 +1,25 @@
+{
+  "inbounds": [{
+    "tag": "vless-quic",
+    "listen": "127.0.0.1",
+    "port": 26411,
+    "protocol": "vless",
+    "settings": {
+      "decryption": "none",
+      "clients": [{"id": "00000000-0000-4000-8000-000000000621"}]
+    },
+    "streamSettings": {
+      "network": "quic",
+      "security": "tls",
+      "tlsSettings": {
+        "alpn": ["h2"],
+        "certificates": [{
+          "certificateFile": "C:/quic-test/leaf.pem",
+          "keyFile": "C:/quic-test/leaf.key"
+        }]
+      },
+      "quicSettings": {"security": "none", "header": {"type": "none"}}
+    }
+  }],
+  "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+}

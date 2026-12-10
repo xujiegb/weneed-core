@@ -1,0 +1,18 @@
+{
+  "inbounds": [{
+    "tag": "upgrade", "listen": "127.0.0.1", "port": 26111,
+    "protocol": "vless",
+    "settings": {
+      "decryption": "none", "clients": [{"id": "00000000-3412-4000-8000-000000000001"}]
+    },
+    "streamSettings": {
+      "network": "httpupgrade",
+      "httpupgradeSettings": {"host": "upgrade.test", "path": "/vless-upgrade"}
+    }
+  }],
+  "outbounds": [
+    {"tag": "blocked", "protocol": "blackhole"},
+    {"tag": "loopback", "protocol": "freedom", "sendThrough": "127.0.0.1"}
+  ],
+  "routing": {"rules": [{"type": "field", "ip": ["127.0.0.1"], "outboundTag": "loopback"}]}
+}

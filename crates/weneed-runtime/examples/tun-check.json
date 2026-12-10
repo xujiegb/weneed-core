@@ -1,0 +1,13 @@
+{
+  "wintun_dll": "D:/absolute/path/wintun/bin/amd64/wintun.dll",
+  "guid": "cfb12ea1-a0bf-41db-a391-74dbba315d68",
+  "evidence_directory": "D:/absolute/path/new-run-01",
+  "outbound_interface_index": 1,
+  "outbound_local_ipv4": "127.0.0.1",
+  "network_change_approved": false,
+  "core_config": {
+    "inbounds": [{"tag":"unused","protocol":"socks","listen":"127.0.0.1","port":10899}],
+    "outbounds": [{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],
+    "routing": {"domainStrategy":"AsIs","rules":[{"type":"field","ip":["203.0.113.7/32"],"outboundTag":"block"}]}
+  }
+}

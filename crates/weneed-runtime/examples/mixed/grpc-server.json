@@ -1,0 +1,52 @@
+{
+  "inbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "00000000-0000-0000-0000-000000000001"
+          }
+        ]
+      },
+      "streamSettings": {
+        "grpcSettings": {
+          "serviceName": "mixed-demo"
+        },
+        "security": "none",
+        "network": "grpc"
+      },
+      "listen": "127.0.0.1",
+      "tag": "grpc-server",
+      "port": 19092
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "blocked",
+      "protocol": "blackhole"
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ],
+  "dns": {
+    "hosts": {
+      "full:grpc-target.mixed.invalid": "127.0.0.1"
+    }
+  },
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "outboundTag": "direct",
+        "domain": [
+          "full:grpc-target.mixed.invalid"
+        ],
+        "type": "field"
+      }
+    ]
+  }
+}

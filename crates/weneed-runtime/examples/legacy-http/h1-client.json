@@ -1,0 +1,11 @@
+{
+  "inbounds": [{
+    "tag": "local-socks", "listen": "127.0.0.1", "port": 26290,
+    "protocol": "socks", "settings": {"auth": "noauth"}
+  }],
+  "outbounds": [{
+    "tag": "legacy-http", "protocol": "vless",
+    "settings": {"address": "127.0.0.1", "port": 26291, "id": "00000000-0000-4000-8000-000000002620", "encryption": "none"},
+    "streamSettings": {"network": "http1", "httpSettings": {"host": "stream.legacy-http.test", "path": "/vless-channel", "method": "PUT"}}
+  }]
+}

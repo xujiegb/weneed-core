@@ -1,0 +1,3 @@
+empty|{"dns":false,"inboundTags":[],"outboundTags":[],"routing":false}
+nulls_and_transport|{"dns":false,"inboundTags":[],"outboundTags":[],"routing":false}
+full|{"dns":true,"inboundTags":["first","second"],"outboundTags":["proxy","direct","blocked"],"routing":true}
