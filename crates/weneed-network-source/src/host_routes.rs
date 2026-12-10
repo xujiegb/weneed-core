@@ -1624,7 +1624,15 @@ mod windows_routes {
                 if unicast_count > 4096 {
                     return Err(io::Error::other("unicast linked-list safety cap exceeded"));
                 }
-                // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
+                if !in_buf(unicast.addr(), size_of::<IP_ADAPTER_UNICAST_ADDRESS_LH>(), start, end) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Win32 unicast address outside buffer",
+                    ));
+                }
+                // SAFETY: The record is within the live buffer, but Windows
+                // may return unaligned unicast records.
+                let item = unsafe { unicast.read_unaligned() };
                 let item =
                     unsafe { checked_buf_ref::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }?;
                 if let Some(ip) = ip_from_socket_address(&item.Address, start, end) {
