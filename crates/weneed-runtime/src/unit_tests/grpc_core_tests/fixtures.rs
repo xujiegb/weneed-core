@@ -372,6 +372,61 @@ pub(super) fn finish_client(
     records
 }
 
+// Debug-only: observe the kernel's actual TCP state and matching owned file descriptors.
+// Keep the original rebind requirement unchanged.
+#[cfg(target_os = "linux")]
+fn rebind_kernel_snapshot(address: SocketAddr) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut inodes = std::collections::BTreeSet::new();
+    let port = format!("{:04X}", address.port());
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        match std::fs::read_to_string(table) {
+            Ok(content) => {
+                for line in content.lines().skip(1) {
+                    let fields: Vec<_> = line.split_whitespace().collect();
+                    if fields.len() < 10 || !fields[1].ends_with(&format!(":{port}")) {
+                        continue;
+                    }
+                    let state = match fields[3] {
+                        "01" => "ESTABLISHED",
+                        "04" => "FIN_WAIT1",
+                        "05" => "FIN_WAIT2",
+                        "06" => "TIME_WAIT",
+                        "07" => "CLOSE",
+                        "08" => "CLOSE_WAIT",
+                        "09" => "LAST_ACK",
+                        "0A" => "LISTEN",
+                        "0B" => "CLOSING",
+                        other => other,
+                    };
+                    let _ = writeln!(out, "{table} local={} remote={} state={state} inode={} raw={line}", fields[1], fields[2], fields[9]);
+                    if fields[9] != "0" {
+                        inodes.insert(format!("socket:[{}]", fields[9]));
+                    }
+                }
+            }
+            Err(error) => { let _ = writeln!(out, "{table} error={error:?}"); }
+        }
+    }
+    match std::fs::read_dir("/proc/self/fd") {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if let Ok(target) = std::fs::read_link(entry.path()) {
+                    if inodes.contains(target.to_string_lossy().as_ref()) {
+                        let _ = writeln!(out, "OWNED_FD {} -> {}", entry.path().display(), target.display());
+                    }
+                }
+            }
+        }
+        Err(error) => { let _ = writeln!(out, "fd scan error={error:?}"); }
+    }
+    if out.is_empty() {
+        out.push_str("no matching TCP rows or owned descriptors");
+    }
+    out
+}
+
 pub(super) fn finish_server(
     core: CoreInstance,
     requests: usize,
@@ -379,6 +434,8 @@ pub(super) fn finish_server(
 ) -> RawServerAsyncSnapshot {
     let control = core.control();
     let address = core.listener_addrs()[0];
+    #[cfg(target_os = "linux")]
+    let before_shutdown = rebind_kernel_snapshot(address);
     let report = core.shutdown().unwrap();
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
     assert!(!report.shutdown_bound_exceeded(), "{report:?}");
@@ -425,9 +482,16 @@ pub(super) fn finish_server(
         "{snapshot:?}"
     );
     eprintln!("GRPC_SERVER_TERMINAL grpc={grpc:?} snapshot={snapshot:?}");
-    assert!(
-        TcpListener::bind(address).is_ok(),
-        "server listener retained"
-    );
+    if let Err(error) = TcpListener::bind(address) {
+        #[cfg(target_os = "linux")]
+        eprintln!(
+            "GRPC_REBIND_DEBUG address={address} pid={} errno={:?} kind={:?}\nBEFORE_SHUTDOWN:\n{before_shutdown}\nAFTER_FAILED_BIND:\n{}",
+            std::process::id(),
+            error.raw_os_error(),
+            error.kind(),
+            rebind_kernel_snapshot(address),
+        );
+        panic!("server listener retained: address={address} error={error:?}");
+    }
     snapshot
 }
