@@ -123,6 +123,10 @@ jobs:
       - name: Build and test
         shell: bash
         run: |
+          # BSD loopback tests require a second local IPv4 address.
+          if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2[[:space:]]'; then
+            sudo ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
+          fi
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
           cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
           if [[ $FULL_TESTS == true ]]; then
@@ -414,6 +418,10 @@ jobs:
             set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
             CMAKE
             else
+              # BSD loopback tests require a second local IPv4 address.
+              if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2[[:space:]]'; then
+                ifconfig lo0 inet 127.0.0.2/32 alias
+              fi
               rustup component add clippy
               cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
               cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
