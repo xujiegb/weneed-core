@@ -350,7 +350,7 @@ impl PlatformSocketPolicy for RecordingPolicy {
             {
                 #[cfg(windows)]
                 {
-                    socket.raw_socket()
+                    u64::from(socket.raw_socket())
                 }
                 #[cfg(unix)]
                 {
@@ -1107,7 +1107,7 @@ fn synchronous_windows_tcp_returns_the_original_blocking_socket() {
         )
         .unwrap();
     let protected_socket = policy.observations.lock().unwrap()[0].2;
-    assert_eq!(protected_socket, attempt.socket.as_raw_socket());
+    assert_eq!(protected_socket, u64::from(attempt.socket.as_raw_socket()));
     let (mut accepted, client_address) = listener.accept().unwrap();
     accepted.write_all(b"server").unwrap();
     let mut stream = attempt
@@ -1118,7 +1118,7 @@ fn synchronous_windows_tcp_returns_the_original_blocking_socket() {
         )
         .unwrap();
 
-    assert_eq!(protected_socket, stream.as_raw_socket());
+    assert_eq!(protected_socket, u64::from(stream.as_raw_socket()));
     assert_eq!(stream.peer_addr().unwrap(), target);
     assert_eq!(stream.local_addr().unwrap(), client_address);
     for _ in 0..64 {
