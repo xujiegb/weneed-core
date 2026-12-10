@@ -373,6 +373,13 @@ async fn server_final_target_flush_stays_bounded_by_the_first_read_eof() {
     assert!(returned_at >= first && returned_at < first + Duration::from_millis(200));
 }
 
+#[cfg(windows)]
+const CONNECTION_RESET_CODE: i32 = 10054;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CONNECTION_RESET_CODE: i32 = 104;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const CONNECTION_RESET_CODE: i32 = 54;
+
 struct ResetReader;
 
 impl AsyncRead for ResetReader {
@@ -381,7 +388,7 @@ impl AsyncRead for ResetReader {
         _: &mut Context<'_>,
         _: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Poll::Ready(Err(io::Error::from_raw_os_error(10054)))
+        Poll::Ready(Err(io::Error::from_raw_os_error(CONNECTION_RESET_CODE)))
     }
 }
 
@@ -432,7 +439,7 @@ async fn server_ready_read_error_and_cancellation_keep_priority_over_expired_clo
         } else {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
-            assert_eq!(error.raw_os_error(), Some(10054));
+            assert_eq!(error.raw_os_error(), Some(CONNECTION_RESET_CODE));
         }
     }
 }
