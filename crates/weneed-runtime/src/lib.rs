@@ -121,6 +121,7 @@ mod config_driven_reality_h2;
 pub(crate) use weneed_platform_net::connection_budget;
 pub use weneed_protocols::connection_policy;
 mod api_runtime_bridge;
+#[cfg_attr(test, path = "unit_tests")]
 pub mod api_runtime {
     pub use weneed_api::api_runtime::*;
     pub(crate) use crate::api_runtime_bridge::build_api_ui_network;
@@ -158,10 +159,11 @@ pub use weneed_routing_core::HostNetworkType;
 pub mod route_mode;
 pub(crate) mod dial_detour;
 #[cfg(any(feature = "experimental-vless-raw-async", feature = "tun-tcp"))]
+#[cfg_attr(all(test, feature = "tun-tcp"), path = "unit_tests")]
 pub(crate) mod wireguard {
     pub use weneed_protocols::wireguard::*;
     #[cfg(all(test, feature = "tun-tcp"))]
-    #[path = "../unit_tests/wireguard_integration_tests.rs"]
+    #[path = "wireguard_integration_tests.rs"]
     mod integration_tests;
 }
 pub use connection_policy::{AdmittedPolicySession, PolicyEnforcer, PolicyRejectReason, UdpRateDrop};
@@ -282,18 +284,20 @@ pub(crate) use weneed_protocols::anytls_stream;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::anytls_uot;
 pub use weneed_protocols::anytls_accounts;
+#[cfg_attr(all(test, feature = "transport-hysteria2"), path = "unit_tests")]
 pub mod hysteria2 {
     pub use weneed_protocols::hysteria2::*;
     #[cfg(all(test, feature = "transport-hysteria2"))]
-    #[path = "../unit_tests/inline/hysteria2_tests.rs"]
+    #[path = "inline/hysteria2_tests.rs"]
     mod tests;
 }
 pub use weneed_protocols::hysteria_realm;
 pub use weneed_protocols::trojan_accounts;
+#[cfg_attr(all(test, feature = "transport-tuic"), path = "unit_tests")]
 pub mod tuic {
     pub use weneed_protocols::tuic::*;
     #[cfg(all(test, feature = "transport-tuic"))]
-    #[path = "../unit_tests/tuic_tests.rs"]
+    #[path = "tuic_tests.rs"]
     mod tests;
 }
 pub use weneed_protocols::vmess_accounts;
@@ -585,16 +589,18 @@ pub(crate) use weneed_protocols::reality_xhttp_h2_endpoint;
 pub(crate) use weneed_xhttp::server_service;
 pub(crate) use weneed_protocols::socks_frontend_io;
 pub(crate) use weneed_protocols::socks_handshake;
+#[cfg_attr(test, path = "unit_tests")]
 pub(crate) mod socks_listener {
     pub use weneed_protocols::socks_listener::*;
     #[cfg(test)]
-    #[path = "../unit_tests/inline/socks_listener_tests.rs"]
+    #[path = "inline/socks_listener_tests.rs"]
     mod tests;
 }
+#[cfg_attr(test, path = "unit_tests")]
 pub(crate) mod socks_session {
     pub use weneed_protocols::socks_session::*;
     #[cfg(test)]
-    #[path = "../unit_tests/inline/socks_session_tests.rs"]
+    #[path = "inline/socks_session_tests.rs"]
     mod tests;
 }
 #[cfg(feature = "experimental-h2-async")]
@@ -633,9 +639,11 @@ pub(crate) use weneed_xhttp::vless_encryption_handshake;
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 pub(crate) use weneed_protocols::vless_encryption_server_async;
 pub(crate) use weneed_xhttp::vless_encryption_stream;
+#[cfg_attr(test, path = "unit_tests")]
 pub(crate) mod vless_xhttp_client {
     pub use weneed_xhttp::vless_xhttp_client::*;
     #[cfg(feature = "experimental-h1-async-client")]
+    #[cfg_attr(test, path = ".")]
     pub mod asynchronous {
         pub use weneed_xhttp::vless_xhttp_client::asynchronous::*;
         #[cfg(test)]
@@ -670,10 +678,11 @@ pub(crate) mod vless_xhttp_client {
             weneed_routing_core::{Destination as RoutingDestination, DomainName, Host, Network},
         };
         #[cfg(test)]
-        #[path = "../../unit_tests/vless_xhttp_async_client_tests.rs"]
+        #[path = "vless_xhttp_async_client_tests.rs"]
         mod tests;
     }
     #[cfg(feature = "experimental-h2-async")]
+    #[cfg_attr(test, path = ".")]
     pub mod h2_asynchronous {
         pub use weneed_xhttp::vless_xhttp_client::h2_asynchronous::*;
         #[cfg(test)]
@@ -706,11 +715,11 @@ pub(crate) mod vless_xhttp_client {
             weneed_routing_core::{Destination as RoutingDestination, DomainName, Host, Network},
         };
         #[cfg(test)]
-        #[path = "../../unit_tests/vless_xhttp_h2_async_lifecycle_tests.rs"]
+        #[path = "vless_xhttp_h2_async_lifecycle_tests.rs"]
         mod lifecycle_tests;
     }
     #[cfg(test)]
-    #[path = "../unit_tests/vless_xhttp_client_duplex_harness.rs"]
+    #[path = "vless_xhttp_client_duplex_harness.rs"]
     mod tests;
 }
 pub(crate) use weneed_xhttp::xhttp_application_request;
