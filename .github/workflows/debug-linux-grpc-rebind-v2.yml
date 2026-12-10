@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Debug Linux gRPC port lifecycle v2
+
+on:
+  push:
+    branches: ['debug/linux-grpc-rebind-v2']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  gnu-x86_64:
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 120
+    steps:
+      - name: Install build and diagnostic tools
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake ninja-build \
+            clang llvm pkg-config perl python3 binutils tar gzip bindgen libclang-dev strace
+          bindgen --version
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+      - name: Reproduce with independent attempts and retain diagnostics
+        shell: bash
+        run: |
+          rustc -vV
+          uname -a
+          cat /proc/sys/net/ipv4/ip_local_port_range
+          cat /proc/sys/net/ipv4/tcp_tw_reuse
+          mkdir -p debug-logs
+          status=0
+          set -o pipefail
+          if ! cargo test --locked --workspace --lib --no-fail-fast --features weneed-runtime/production --target x86_64-unknown-linux-gnu 2>&1 | tee debug-logs/workspace.log; then status=1; fi
+          for attempt in 1 2 3 4 5 6; do
+            echo "gRPC parallel stress attempt $attempt"
+            if ! cargo test --locked -p weneed-runtime --lib --features production --target x86_64-unknown-linux-gnu grpc_core_tests 2>&1 | tee "debug-logs/parallel-$attempt.log"; then status=1; fi
+          done
+          echo "Serial control: exact mixed routing test"
+          if ! cargo test --locked -p weneed-runtime --lib --features production --target x86_64-unknown-linux-gnu mixed_routing_ip_on_demand_order_failure_fallback_and_original_proxy_domain -- --test-threads=1 2>&1 | tee debug-logs/serial.log; then status=1; fi
+          echo "Traced gRPC parallel attempt"
+          if strace -qq -o /tmp/strace-probe true; then
+            if ! strace -f -qq -ttt -yy -s 128 -e trace=bind,listen,connect,accept,accept4,shutdown,close,setsockopt,getsockname -o debug-logs/socket.strace cargo test --locked -p weneed-runtime --lib --features production --target x86_64-unknown-linux-gnu grpc_core_tests 2>&1 | tee debug-logs/traced.log; then status=1; fi
+            grep 'EADDRINUSE' debug-logs/socket.strace | head -80 || true
+          else
+            echo "strace is not permitted in this runner container"
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-grpc-port-lifecycle-v2
+          path: debug-logs/
+          if-no-files-found: warn
