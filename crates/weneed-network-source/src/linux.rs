@@ -90,7 +90,9 @@ const FD_CLOEXEC: c_int = 1;
     target_arch = "x86",
     target_arch = "arm",
     target_arch = "riscv64",
-    target_arch = "loongarch64"
+    target_arch = "loongarch64",
+    target_arch = "powerpc64",
+    target_arch = "s390x"
 ))]
 const O_NONBLOCK: c_int = 0o4000;
 const O_CLOEXEC: c_int = 0o2_000_000;
