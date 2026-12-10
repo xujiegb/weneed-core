@@ -125,7 +125,7 @@ pub mod api_runtime {
     pub use weneed_api::api_runtime::*;
     pub(crate) use crate::api_runtime_bridge::build_api_ui_network;
     #[cfg(test)]
-    #[path = "../unit_tests/inline/api_runtime_core_tests.rs"]
+    #[path = "inline/api_runtime_core_tests.rs"]
     mod tests;
 }
 pub use weneed_protocols::inbound_accounts;
