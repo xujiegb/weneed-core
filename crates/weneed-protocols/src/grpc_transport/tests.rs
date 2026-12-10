@@ -159,6 +159,8 @@ impl Connection {
         }
         let listener = listener.expect("bounded gRPC mechanism port range unavailable");
         let address = listener.local_addr().unwrap();
+        assert!(client_io.set_nodelay(true).is_ok());
+        assert!(server_io.set_nodelay(true).is_ok());
         let client_io = TcpStream::connect(address).await.unwrap();
         let (server_io, peer) = listener.accept().await.unwrap();
         assert_eq!(peer, client_io.local_addr().unwrap());
