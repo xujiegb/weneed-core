@@ -24,6 +24,7 @@
 #[cfg(feature = "tun-tcp")]
 mod tun_runtime_bridge;
 #[cfg(feature = "tun-tcp")]
+#[path = "unit_tests"]
 pub mod tun_core {
     pub use weneed_tun_platform::tun_core::*;
     pub use crate::tun_runtime_bridge::{PreparedTunCore, TunCore};
@@ -53,16 +54,16 @@ pub mod tun_core {
         weneed_tun_tcp::{MemoryPacketIo, OwnedPacketIo},
     };
     #[cfg(test)]
-    #[path = "../unit_tests/tun_core_stop_order_tests.rs"]
+    #[path = "tun_core_stop_order_tests.rs"]
     mod stop_order_tests;
     #[cfg(test)]
-    #[path = "../unit_tests/tun_core_owner_tests.rs"]
+    #[path = "tun_core_owner_tests.rs"]
     mod owner_tests;
     #[cfg(test)]
-    #[path = "../unit_tests/tun_core_protocol_identity_tests.rs"]
+    #[path = "tun_core_protocol_identity_tests.rs"]
     mod protocol_identity_tests;
     #[cfg(test)]
-    #[path = "../unit_tests/inline/tun_core_gap_c_tests.rs"]
+    #[path = "inline/tun_core_gap_c_tests.rs"]
     mod gap_c_tests;
 }
 #[cfg(all(test, feature = "tun-tcp"))]
