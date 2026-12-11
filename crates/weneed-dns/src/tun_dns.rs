@@ -393,7 +393,7 @@ impl TunDns {
             const HOST_IPS_TTL: Duration = Duration::from_secs(5);
             let scope = self.authority.resolver_scope();
             let now = Instant::now();
-            return self.update(|state| {
+            self.update(|state| {
                 let refresh = state.host_ips_cache.as_ref().is_none_or(
                     |(cached_scope, cached_at, _)| {
                         *cached_scope != scope || now.saturating_duration_since(*cached_at) >= HOST_IPS_TTL
@@ -419,7 +419,7 @@ impl TunDns {
                     .host_ips_cache
                     .as_ref()
                     .is_some_and(|(_, _, ips)| ips.contains(&canonical))
-            });
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {

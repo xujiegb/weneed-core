@@ -374,6 +374,10 @@ impl H1ConnectionIo for RealityClientStream {
 }
 
 #[derive(Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Plain variant stays inline for low-overhead plain H1 dials; LinuxNetnsHandle expands it on Linux"
+)]
 pub enum VlessH1PacketConnector {
     Plain(PlatformH1PacketConnector),
     Tls(Box<TlsH1PacketConnector>),

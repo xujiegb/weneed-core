@@ -188,6 +188,9 @@ impl Query {
         mut cancellation: watch::Receiver<bool>,
         network_cancellation: &CancellationToken,
     ) -> Result<Arc<Answer>, LookupFailure> {
+        if *cancellation.borrow() || network_cancellation.is_cancelled() {
+            return Err(LookupFailure::Cancelled);
+        }
         let mut result = self.result.clone();
         tokio::select! {
             biased;

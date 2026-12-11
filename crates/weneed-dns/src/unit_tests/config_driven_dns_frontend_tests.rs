@@ -159,6 +159,25 @@ impl Drop for Fixture {
     }
 }
 
+async fn drain_owner(parts: &ConfiguredNetworkParts, timeout: Duration) -> Result<(), ()> {
+    let (drained, drained_receiver) = std_mpsc::sync_channel(1);
+    parts
+        .resolver
+        .shared
+        .commands
+        .send(OwnerCommand::Drain { drained })
+        .await
+        .map_err(|_| ())?;
+    tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || drained_receiver.recv_timeout(timeout)),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?
+    .map_err(|_| ())
+}
+
 async fn lookup(
     parts: &ConfiguredNetworkParts,
     authority: &crate::NetworkAuthority,
@@ -498,6 +517,9 @@ async fn frontend_cancel_discards_late_publication_and_owner_remains_usable() {
     cancel.cancel();
     assert!(matches!(future.await, Err(LookupFailure::Cancelled)));
     fixture.release_first_reply();
+    drain_owner(&parts, Duration::from_secs(2))
+        .await
+        .expect("cancelled command must unwind before follow-up lookup");
     let answer = lookup(&parts, &authority).await;
     assert_eq!(answer.source, FrontendDnsSource::Upstream);
     assert_eq!(fixture.queries.load(Ordering::Acquire), 2);
@@ -516,7 +538,7 @@ async fn dropping_frontend_future_cancels_real_command_without_cancelling_shared
         let future = parts.resolver.lookup_frontend_with_context(
             &domain,
             ResolveQuery::IPV4,
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(10),
             &shared_cancel,
             authority.resolver_scope(),
             None,
@@ -530,11 +552,12 @@ async fn dropping_frontend_future_cancels_real_command_without_cancelling_shared
         assert_eq!(fixture.queries.load(Ordering::Acquire), 1);
     }
     assert!(!shared_cancel.is_cancelled());
-    let answer = tokio::time::timeout(Duration::from_millis(500), lookup(&parts, &authority))
+    drain_owner(&parts, Duration::from_secs(2))
         .await
-        .expect(
-            "abandoned command must not hold the serial DNS owner until its two-second deadline",
-        );
+        .expect("abandoned command must cancel before its ten-second deadline");
+    let answer = tokio::time::timeout(Duration::from_secs(2), lookup(&parts, &authority))
+        .await
+        .expect("owner must remain usable after abandoned command cancels");
     assert_eq!(answer.source, FrontendDnsSource::Upstream);
     assert_eq!(fixture.queries.load(Ordering::Acquire), 2);
     let report = parts.owner.finish().unwrap();

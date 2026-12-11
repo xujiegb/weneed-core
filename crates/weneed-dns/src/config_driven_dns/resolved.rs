@@ -420,6 +420,10 @@ fn build_link_platforms(
     (platform_with_iface, platform_mark_only)
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "short-lived local control-flow enum inside async resolved upstream dispatch"
+)]
 enum ResolvedStep {
     Done(LookupOutcome),
     Retry {

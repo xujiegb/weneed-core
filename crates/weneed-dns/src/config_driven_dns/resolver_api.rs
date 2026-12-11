@@ -1234,15 +1234,14 @@ pub(super) fn spawn_configured_network_owned(
                 .as_deref()
                 .and_then(native::PreparedNativeDns::active_resolved_state)
             {
-                match runtime.block_on(resolved_dbus::start_service(
+                if let Ok(svc) = runtime.block_on(resolved_dbus::start_service(
                     resolved_state,
                     Arc::clone(&owner_shared),
                 )) {
-                    Ok(svc) => Some(svc),
-                    Err(_) => {
-                        let _ = startup.send(Err(ConfiguredNetworkSpawnError::ResolvedDbus));
-                        return counters.snapshot();
-                    }
+                    Some(svc)
+                } else {
+                    let _ = startup.send(Err(ConfiguredNetworkSpawnError::ResolvedDbus));
+                    return counters.snapshot();
                 }
             } else {
                 None

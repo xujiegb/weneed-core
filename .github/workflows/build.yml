@@ -287,13 +287,14 @@ jobs:
           else
             apk add --no-cache lld alpine-keys
             sysroot=/opt/alpine-target
-            mkdir -p "$sysroot/etc/apk" /opt/cross/bin
-            cp -a /etc/apk/keys /etc/apk/repositories "$sysroot/etc/apk/"
+            mkdir -p "$sysroot/etc/apk/keys" /opt/cross/bin
+            cp -a /etc/apk/repositories "$sysroot/etc/apk/"
             if [ -d "/usr/share/apk/keys/$ARCH" ]; then
-              cp -a "/usr/share/apk/keys/$ARCH/." "$sysroot/etc/apk/keys/"
+              cp -Lf "/usr/share/apk/keys/$ARCH/"*.pub "$sysroot/etc/apk/keys/"
             else
-              find /usr/share/apk/keys -type f -name '*.pub' -exec cp -a {} "$sysroot/etc/apk/keys/" \;
+              find /etc/apk/keys /usr/share/apk/keys -name '*.pub' -exec cp -Lf {} "$sysroot/etc/apk/keys/" \;
             fi
+            test -n "$(find "$sysroot/etc/apk/keys" -type f -name '*.pub')"
             apk --root "$sysroot" --arch "$ARCH" --no-scripts add --initdb --no-cache \
               "rust~$RUST_VERSION" gcc g++ musl-dev linux-headers libatomic
             test "$(apk info -v rust)" = "$(apk --root "$sysroot" info -v rust)"

@@ -423,6 +423,10 @@ impl RuntimeUdpConnection {
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
+    #[allow(
+        clippy::boxed_local,
+        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
+    )]
     fn try_into_native_vmess_multi_target(
         io: Box<crate::vless_raw_io::OwnedRawIo>,
         encoder: BodyEncoder,
@@ -449,6 +453,10 @@ impl RuntimeUdpConnection {
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
+    #[allow(
+        clippy::boxed_local,
+        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
+    )]
     fn try_into_native_trojan_multi_target(
         io: Box<crate::vless_raw_io::OwnedRawIo>,
         authentication: crate::trojan_protocol::PasswordHash,
@@ -566,6 +574,10 @@ impl RuntimeUdpConnection {
         }
     }
 
+    #[allow(
+        clippy::boxed_local,
+        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
+    )]
     fn split_raw_vless(
         io: Box<GatedRawIo>,
         response: OutboundSession<OutboundRequestSent>,
@@ -623,6 +635,10 @@ impl RuntimeUdpConnection {
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
+    #[allow(
+        clippy::boxed_local,
+        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
+    )]
     fn split_native_vmess(
         io: Box<crate::vless_raw_io::OwnedRawIo>,
         encoder: BodyEncoder,
@@ -648,6 +664,10 @@ impl RuntimeUdpConnection {
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
+    #[allow(
+        clippy::boxed_local,
+        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
+    )]
     fn split_native_trojan(
         io: Box<crate::vless_raw_io::OwnedRawIo>,
         authentication: crate::trojan_protocol::PasswordHash,
@@ -683,6 +703,10 @@ impl RuntimeUdpConnection {
         )
     }
 
+    #[allow(
+        clippy::boxed_local,
+        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
+    )]
     fn split_trojan(
         io: Box<GatedRawIo>,
         authentication: crate::trojan_protocol::PasswordHash,
@@ -700,6 +724,10 @@ impl RuntimeUdpConnection {
         )
     }
 
+    #[allow(
+        clippy::boxed_local,
+        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
+    )]
     fn split_vmess(
         io: Box<GatedRawIo>,
         encoder: BodyEncoder,

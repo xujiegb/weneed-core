@@ -61,9 +61,12 @@ pub(super) const SD_RESOLVED_MDNS_IPV4: u64 = 1 << 3;
 pub(super) const SD_RESOLVED_MDNS_IPV6: u64 = 1 << 4;
 pub(super) const SD_RESOLVED_AUTHENTICATED: u64 = 1 << 9;
 pub(super) const SD_RESOLVED_SYNTHETIC: u64 = 1 << 19;
+#[cfg(test)]
 pub(super) const SD_RESOLVED_FROM_CACHE: u64 = 1 << 20;
 pub(super) const SD_RESOLVED_FROM_ZONE: u64 = 1 << 21;
+#[cfg(test)]
 pub(super) const SD_RESOLVED_FROM_TRUST_ANCHOR: u64 = 1 << 22;
+#[cfg(test)]
 pub(super) const SD_RESOLVED_FROM_NETWORK: u64 = 1 << 23;
 
 const SD_RESOLVED_NON_DNS_OR_LOCAL_MASK: u64 = SD_RESOLVED_LLMNR_IPV4
@@ -168,6 +171,7 @@ impl WireWriter {
         self.buf.push(v);
     }
 
+    #[cfg(test)]
     fn write_bool(&mut self, v: bool) {
         self.write_u32(u32::from(v));
     }
@@ -1832,6 +1836,7 @@ fn dispatch_sync_method(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
 struct ReplyMeta<'a> {
     serial: u32,
     reply_serial: u32,

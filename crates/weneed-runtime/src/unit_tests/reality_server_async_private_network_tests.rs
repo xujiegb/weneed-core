@@ -11,7 +11,14 @@ fn reality_core_partial_start_failure_joins_dns_cpu_bridge_and_listener() {
     let port = free_port();
     let mut value: serde_json::Value = serde_json::from_str(&reality_server_json(
         port, observation.local_addr().unwrap())).unwrap();
-    value["dns"] = serde_json::json!({"hosts":{"full:unused.reality.test":"127.0.0.1"}});
+    value["dns"] = serde_json::json!({
+        "resolvers": [{
+            "tag": "hosts",
+            "type": "hosts",
+            "settings": {"entries": {"unused.reality.test": "127.0.0.1"}}
+        }],
+        "final": "hosts"
+    });
     let counting = CountingPolicy::new(None);
     let prepared = configured_server(&value, counted_platform(&counting));
     let control = prepared.control();
