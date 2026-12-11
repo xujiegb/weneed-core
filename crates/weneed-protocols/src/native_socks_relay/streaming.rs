@@ -1,0 +1,657 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(any(
+    test,
+    feature = "experimental-h2-async",
+    feature = "experimental-vless-raw-async"
+))]
+use tokio::io::AsyncWriteExt;
+#[cfg(any(
+    feature = "experimental-h1-async-socks",
+    feature = "experimental-h2-async",
+    feature = "experimental-vless-raw-async"
+))]
+use tokio::net::TcpStream;
+use weneed_reality_server_flight::CancellationToken;
+use weneed_socks_wire::SocksReplyCode;
+
+use super::bind_handshake::{SocksReplyContext, commit_reply_io_dyn};
+#[cfg(any(
+    feature = "experimental-h1-async-socks",
+    feature = "experimental-h2-async"
+))]
+use super::bind_handshake::commit_reply;
+#[cfg(any(
+    test,
+    feature = "experimental-h2-async",
+    feature = "experimental-vless-raw-async"
+))]
+use super::directions::{UploadReadEnd, relay_error};
+#[cfg(any(
+    test,
+    feature = "experimental-h1-async-socks",
+    feature = "experimental-h2-async",
+    feature = "experimental-vless-raw-async",
+    all(feature = "tun-tcp", feature = "transport-xhttp")
+))]
+use super::directions::{
+    UploadRelayControl, UploadStopPolicy, observe_cancellation_at,
+    relay_download_with_policy_dyn, relay_upload_with_policy_and_monitor,
+};
+use super::policy_session::AsyncPolicyMonitor;
+#[cfg(any(
+    feature = "experimental-h1-async-socks",
+    feature = "experimental-h2-async",
+    all(feature = "tun-tcp", feature = "transport-xhttp")
+))]
+use crate::native_socks_transport::PacketRelayReport;
+use crate::native_socks_transport::{
+    CaptureNativeWrite, NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
+    StreamingRelayReport,
+};
+use crate::socks_async_session::{AsyncSocksSessionEvent, AsyncSocksSessionObserver};
+use crate::socks_handshake::SocksReplyVersion;
+use crate::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
+
+/// Type-erased split client stream halves and local address for SOCKS streaming relays.
+pub struct SplitClientIo<'a> {
+    pub reader: &'a mut (dyn AsyncRead + Unpin + Send),
+    pub writer: &'a mut (dyn AsyncWrite + Unpin + Send),
+    pub local_addr: std::net::SocketAddr,
+}
+
+/// Shared admission timestamp, cancellation, observer, and optional policy monitor for SOCKS relays.
+#[derive(Clone, Copy)]
+pub struct SocksRelayContext<'a> {
+    pub admitted_at: Instant,
+    pub cancellation: &'a CancellationToken,
+    pub observer: &'a dyn AsyncSocksSessionObserver,
+    pub policy: Option<&'a Arc<AsyncPolicyMonitor>>,
+}
+
+/// Shared reply and relay context for serving an established upstream session.
+#[derive(Clone, Copy)]
+pub struct SocksServeContext<'a> {
+    pub reply_version: SocksReplyVersion,
+    pub skip_connect_reply: bool,
+    pub deadline: Instant,
+    pub admitted_at: Instant,
+    pub cancellation: &'a CancellationToken,
+    pub observer: &'a dyn AsyncSocksSessionObserver,
+    pub policy: Option<&'a Arc<AsyncPolicyMonitor>>,
+}
+
+impl<'a> SocksServeContext<'a> {
+    #[must_use]
+    pub const fn reply_context(self) -> SocksReplyContext<'a> {
+        SocksReplyContext {
+            deadline: self.deadline,
+            admitted_at: self.admitted_at,
+            cancellation: self.cancellation,
+            observer: self.observer,
+        }
+    }
+
+    #[must_use]
+    pub const fn relay_context(self) -> SocksRelayContext<'a> {
+        SocksRelayContext {
+            admitted_at: self.admitted_at,
+            cancellation: self.cancellation,
+            observer: self.observer,
+            policy: self.policy,
+        }
+    }
+}
+
+/// Commits the SOCKS success reply and relays a packet-oriented session through final close.
+///
+/// # Errors
+///
+/// Returns [`SocksSessionError`] if committing the reply, relaying packets, or closing the
+/// upstream session fails.
+#[cfg(any(
+    feature = "experimental-h1-async-socks",
+    feature = "experimental-h2-async"
+))]
+pub async fn serve_packet_ready<R, W, P>(
+    client: &mut TcpStream,
+    mut reader: R,
+    mut writer: W,
+    initial_payload: Vec<u8>,
+    ctx: SocksServeContext<'_>,
+    report: &mut P,
+) -> Result<P::End, SocksSessionError>
+where
+    R: NativeSocksRead,
+    W: NativeSocksWrite,
+    P: PacketRelayReport<W>,
+{
+    #[cfg(all(test, feature = "experimental-h2-async"))]
+    if let Some(gate) = ctx.observer.test_reply_gate() {
+        gate.arm(writer.test_response_receipts());
+    }
+    report.record_protocol_id(writer.session_id());
+    let result = match commit_reply(
+        client,
+        ctx.reply_version,
+        SocksReplyCode::Succeeded,
+        ctx.reply_context(),
+        report,
+    )
+    .await
+    {
+        Ok(true) => {
+            let (mut client_reader, mut client_writer) = client.split();
+            relay_packet_directions_dyn(
+                &mut client_reader,
+                &mut client_writer,
+                &mut reader,
+                &mut writer,
+                &initial_payload,
+                ctx.relay_context(),
+                report,
+            )
+            .await
+        }
+        Ok(false) => Ok(P::cancelled()),
+        Err(error) => Err(error),
+    };
+    close_ready_dyn(&mut writer, result, ctx.observer, report, ctx.admitted_at).await
+}
+
+/// Commits the SOCKS success reply and relays a streaming session without a policy monitor.
+///
+/// # Errors
+///
+/// Returns [`SocksSessionError`] if replying, relaying either direction, or closing upstream fails.
+#[cfg(any(
+    feature = "experimental-h2-async",
+    feature = "experimental-vless-raw-async"
+))]
+pub async fn serve_stream_ready<R, W, P>(
+    client: &mut TcpStream,
+    reader: R,
+    writer: W,
+    initial_payload: Vec<u8>,
+    ctx: SocksServeContext<'_>,
+    report: &mut P,
+) -> Result<P::End, SocksSessionError>
+where
+    R: NativeSocksRead,
+    W: NativeStreamingWrite,
+    P: StreamingRelayReport<W>,
+{
+    let local_addr = client
+        .local_addr()
+        .map_err(|error| SocksSessionError::LocalAddress { kind: error.kind() })?;
+    let (mut client_reader, mut client_writer) = client.split();
+    serve_stream_ready_with_policy_dyn(
+        SplitClientIo {
+            reader: &mut client_reader,
+            writer: &mut client_writer,
+            local_addr,
+        },
+        reader,
+        writer,
+        initial_payload,
+        ctx,
+        report,
+    )
+    .await
+}
+
+/// Relays a streaming session over type-erased client I/O and observer handles.
+///
+/// # Errors
+///
+/// Returns [`SocksSessionError`] if replying, relaying either direction, or closing upstream fails.
+pub async fn serve_stream_ready_with_policy_dyn<R, W, P>(
+    client: SplitClientIo<'_>,
+    mut reader: R,
+    mut writer: W,
+    initial_payload: Vec<u8>,
+    ctx: SocksServeContext<'_>,
+    report: &mut P,
+) -> Result<P::End, SocksSessionError>
+where
+    R: NativeSocksRead,
+    W: NativeStreamingWrite,
+    P: StreamingRelayReport<W>,
+{
+    #[cfg(all(test, feature = "experimental-h2-async"))]
+    if let Some(gate) = ctx.observer.test_reply_gate() {
+        gate.arm(writer.test_response_receipts());
+    }
+    report.record_protocol_id(writer.session_id());
+    let replied_ok = if ctx.skip_connect_reply {
+        Ok(true)
+    } else {
+        commit_reply_io_dyn(
+            client.writer,
+            client.local_addr,
+            ctx.reply_version,
+            SocksReplyCode::Succeeded,
+            ctx.reply_context(),
+            report,
+        )
+        .await
+    };
+    let result = match replied_ok {
+        Ok(true) => {
+            relay_streaming_directions_with_policy_dyn(
+                client.reader,
+                client.writer,
+                &mut reader,
+                &mut writer,
+                &initial_payload,
+                ctx.relay_context(),
+                report,
+            )
+            .await
+        }
+        Ok(false) => Ok(P::cancelled()),
+        Err(error) => Err(error),
+    };
+    close_ready_dyn(&mut writer, result, ctx.observer, report, ctx.admitted_at).await
+}
+
+/// The concrete writer joins its own session owners under its existing close
+/// authority. Partial replies, direction failures and cancellation all reach
+/// this same cleanup; an earlier error retains precedence over close failure.
+///
+/// # Errors
+///
+/// Returns the prior [`SocksSessionError`] if `result` was `Err`, or a half-close relay I/O error
+/// if closing `writer` fails.
+pub async fn close_ready<W, P, O>(
+    writer: &mut W,
+    result: Result<P::End, SocksSessionError>,
+    observer: &O,
+    report: &mut P,
+    admitted_at: Instant,
+) -> Result<P::End, SocksSessionError>
+where
+    W: NativeSocksWrite,
+    P: CaptureNativeWrite<W>,
+    O: AsyncSocksSessionObserver + ?Sized,
+{
+    close_ready_dyn(writer, result, observer.as_dyn_observer(), report, admitted_at).await
+}
+
+pub(super) async fn close_ready_dyn<W, P>(
+    writer: &mut W,
+    result: Result<P::End, SocksSessionError>,
+    observer: &dyn AsyncSocksSessionObserver,
+    report: &mut P,
+    admitted_at: Instant,
+) -> Result<P::End, SocksSessionError>
+where
+    W: NativeSocksWrite,
+    P: CaptureNativeWrite<W>,
+{
+    let close_started = Instant::now();
+    #[cfg(feature = "experimental-h2-async")]
+    let closed = writer
+        .close_session_after_relay(result.as_ref().is_ok_and(P::normal_packet_close))
+        .await;
+    #[cfg(not(feature = "experimental-h2-async"))]
+    let closed = writer.close_session().await;
+    let at = Instant::now();
+    report.set_close_duration(at.saturating_duration_since(close_started));
+    report.observe(AsyncSocksSessionEvent::CloseFinished, at, admitted_at);
+    report.set_close_error(closed.as_ref().err().map(io::Error::kind));
+    if let Some(submitted_at) = report.capture_write(writer, admitted_at) {
+        observer.observe(
+            AsyncSocksSessionEvent::FirstApplicationSubmitted,
+            submitted_at,
+        );
+    }
+    observer.observe(AsyncSocksSessionEvent::CloseFinished, at);
+    match (result, closed) {
+        (Err(error), _) => Err(error),
+        (Ok(termination), Ok(())) => Ok(termination),
+        (Ok(_), Err(error)) => Err(SocksSessionError::RelayIo {
+            direction: SocksRelayDirection::Uplink,
+            operation: SocksRelayOperation::HalfClose,
+            kind: error.kind(),
+        }),
+    }
+}
+
+/// Relays bidirectional streaming traffic over split client halves without a policy monitor.
+/// Relays bidirectional streaming traffic over type-erased client halves with an optional policy monitor.
+///
+/// # Errors
+///
+/// Returns [`SocksSessionError`] if either relay direction or completion drain fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Type-erased client I/O and observer collapse Cartesian monomorphization"
+)]
+#[cfg(any(
+    test,
+    feature = "experimental-h2-async",
+    feature = "experimental-vless-raw-async"
+))]
+pub async fn relay_streaming_directions_with_policy_dyn<R, W, P>(
+    client_reader: &mut (dyn AsyncRead + Unpin + Send),
+    client_writer: &mut (dyn AsyncWrite + Unpin + Send),
+    reader: &mut R,
+    writer: &mut W,
+    initial_payload: &[u8],
+    ctx: SocksRelayContext<'_>,
+    report: &mut P,
+) -> Result<P::End, SocksSessionError>
+where
+    R: NativeSocksRead,
+    W: NativeStreamingWrite,
+    P: StreamingRelayReport<W>,
+{
+    let SocksRelayContext {
+        admitted_at,
+        cancellation,
+        observer,
+        policy,
+    } = ctx;
+    let mut cancelled_at = None;
+    let mut upload_eof_at = None;
+    let mut upload_end = None;
+    let mut downlink_eof_at = None;
+    #[cfg(feature = "transport-ws")]
+    let whole_close = writer.whole_connection_close();
+    let response_terminal = writer.response_end_stops_upload();
+    #[cfg(feature = "transport-grpc")]
+    let response_drain = writer.response_drain_budget();
+    #[cfg(feature = "transport-ws")]
+    let close_budget = if whole_close {
+        writer.whole_close_budget()
+    } else {
+        None
+    };
+    let result = {
+        let counters = report.counters_mut();
+        // A final response/WS peer Close stops new frontend reads. It never cancels the
+        // current upload future or discards bytes already owned by that future.
+        let keep_upload_reads = CancellationToken::new();
+        let upload = async {
+            let end = relay_upload_with_policy_and_monitor(
+                client_reader,
+                writer,
+                initial_payload,
+                &mut counters.uplink,
+                &mut counters.pipeline_committed,
+                UploadRelayControl {
+                    observer,
+                    stop_reads: &keep_upload_reads,
+                    policy: if response_terminal {
+                        UploadStopPolicy::DrainOwned
+                    } else {
+                        UploadStopPolicy::StopAdmissions
+                    },
+                    monitor: policy,
+                },
+            )
+            .await?;
+            if end == UploadReadEnd::FrontendEof {
+                upload_eof_at = Some(Instant::now());
+                #[cfg(feature = "transport-ws")]
+                if let Some(budget) = &close_budget {
+                    budget.begin();
+                }
+                if let Some(p) = policy {
+                    p.record_eof(SocksRelayDirection::Uplink);
+                }
+            }
+            upload_end = Some(writer.finish_upload().await.map_err(|error| {
+                relay_error(
+                    SocksRelayDirection::Uplink,
+                    SocksRelayOperation::HalfClose,
+                    &error,
+                )
+            })?);
+            Ok::<(), SocksSessionError>(())
+        };
+        let download = async {
+            relay_download_with_policy_dyn(
+                reader,
+                client_writer,
+                &mut counters.downlink,
+                observer,
+                policy,
+            )
+            .await?;
+            let at = Instant::now();
+            downlink_eof_at = Some(at);
+            if response_terminal {
+                #[cfg(feature = "transport-grpc")]
+                if let Some(budget) = &response_drain {
+                    budget.begin();
+                }
+                #[cfg(feature = "transport-ws")]
+                if let Some(budget) = &close_budget {
+                    budget.begin();
+                }
+                keep_upload_reads.cancel();
+            }
+            if let Some(p) = policy {
+                p.record_eof(SocksRelayDirection::Downlink);
+            }
+            observer.observe(AsyncSocksSessionEvent::DownlinkEofObserved, at);
+            client_writer.shutdown().await.map_err(|error| {
+                relay_error(
+                    SocksRelayDirection::Downlink,
+                    SocksRelayOperation::HalfClose,
+                    &error,
+                )
+            })?;
+            Ok::<(), SocksSessionError>(())
+        };
+        let policy_expired = async {
+            if let Some(p) = policy {
+                p.wait_cancelled_or_timed_out().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let close_expired = async {
+            #[cfg(feature = "transport-grpc")]
+            if let Some(budget) = &response_drain {
+                budget.expired().await;
+                return;
+            }
+            #[cfg(feature = "transport-ws")]
+            if let Some(budget) = &close_budget {
+                budget.expired().await;
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        let close_error = || {
+            #[cfg(feature = "transport-grpc")]
+            if let Some(budget) = &response_drain {
+                budget.record_expired();
+            }
+            streaming_close_timeout()
+        };
+        tokio::pin!(upload, download, policy_expired, close_expired);
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                cancelled_at = Some(Instant::now());
+                Ok(P::cancelled())
+            }
+            () = &mut close_expired => Err(close_error()),
+            () = &mut policy_expired => {
+                cancelled_at = Some(Instant::now());
+                Ok(P::cancelled())
+            }
+            result = &mut upload => if let Err(error) = result {
+                Err(error)
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        cancelled_at = Some(Instant::now());
+                        Ok(P::cancelled())
+                    }
+                    () = &mut close_expired => Err(close_error()),
+                    () = &mut policy_expired => {
+                        cancelled_at = Some(Instant::now());
+                        Ok(P::cancelled())
+                    }
+                    result = &mut download => result.map(|()| P::streaming_closed()),
+                }
+            },
+            result = &mut download => if let Err(error) = result {
+                Err(error)
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        cancelled_at = Some(Instant::now());
+                        Ok(P::cancelled())
+                    }
+                    () = &mut close_expired => Err(close_error()),
+                    () = &mut policy_expired => {
+                        cancelled_at = Some(Instant::now());
+                        Ok(P::cancelled())
+                    }
+                    result = &mut upload => result.map(|()| P::streaming_closed()),
+                }
+            },
+        }
+    };
+    // Both borrowed futures are gone before report capture or final close.
+    // Preserve an observed EOF even when upload-end submission later failed.
+    if let Some(at) = upload_eof_at {
+        report.upload_eof(at, admitted_at);
+    }
+    if let Some(observation) = upload_end {
+        report.upload_finished(observation, admitted_at);
+    }
+    if let Some(at) = cancelled_at {
+        observe_cancellation_at(report, observer, admitted_at, at);
+    }
+    let at = Instant::now();
+    report.finish_relay(downlink_eof_at, at, admitted_at);
+    observer.observe(AsyncSocksSessionEvent::RelayFinished, at);
+    result
+}
+
+#[cfg(any(
+    test,
+    feature = "experimental-h2-async",
+    feature = "experimental-vless-raw-async"
+))]
+pub(super) fn streaming_close_timeout() -> SocksSessionError {
+    relay_error(
+        SocksRelayDirection::Uplink,
+        SocksRelayOperation::HalfClose,
+        &io::Error::new(
+            io::ErrorKind::TimedOut,
+            "transport completion drain budget expired",
+        ),
+    )
+}
+
+/// Relays bidirectional packet traffic over split generic client halves.
+/// Relays packet-oriented client and upstream directions over dyn-erased client I/O.
+///
+/// # Errors
+/// Returns [`SocksSessionError`] if either direction encounters a transport, timeout, or framing error.
+#[cfg(any(
+    feature = "experimental-h1-async-socks",
+    feature = "experimental-h2-async",
+    all(feature = "tun-tcp", feature = "transport-xhttp")
+))]
+pub async fn relay_packet_directions_dyn<R, W, P>(
+    client_reader: &mut (dyn AsyncRead + Unpin + Send),
+    client_writer: &mut (dyn AsyncWrite + Unpin + Send),
+    reader: &mut R,
+    writer: &mut W,
+    initial_payload: &[u8],
+    ctx: SocksRelayContext<'_>,
+    report: &mut P,
+) -> Result<P::End, SocksSessionError>
+where
+    R: NativeSocksRead,
+    W: NativeSocksWrite,
+    P: PacketRelayReport<W>,
+{
+    let SocksRelayContext {
+        admitted_at,
+        cancellation,
+        observer,
+        policy: _,
+    } = ctx;
+    let mut cancelled_at = None;
+    let mut downlink_eof_at = None;
+    let result = {
+        let counters = report.counters_mut();
+        // This local signal only stops new socket reads/write admissions. It
+        // never cancels the protocol write already being driven by upload.
+        let stop_reads = CancellationToken::new();
+        let upload = async {
+            relay_upload_with_policy_and_monitor(
+                client_reader,
+                writer,
+                initial_payload,
+                &mut counters.uplink,
+                &mut counters.pipeline_committed,
+                UploadRelayControl {
+                    observer,
+                    stop_reads: &stop_reads,
+                    policy: UploadStopPolicy::StopAdmissions,
+                    monitor: None,
+                },
+            )
+            .await
+            .map(|_| ())
+        };
+        tokio::pin!(upload);
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                cancelled_at = Some(Instant::now());
+                Ok(P::cancelled())
+            }
+            result = &mut upload => {
+                result.map(|()| P::packet_closed(SocksRelayDirection::Uplink))
+            }
+            result = relay_download_with_policy_dyn(reader, client_writer, &mut counters.downlink, observer, None) => {
+                if let Err(error) = result {
+                    Err(error)
+                } else {
+                        let at = Instant::now();
+                        downlink_eof_at = Some(at);
+                        observer.observe(AsyncSocksSessionEvent::DownlinkEofObserved, at);
+                        stop_reads.cancel();
+                        tokio::select! {
+                            biased;
+                            () = cancellation.cancelled() => {
+                                cancelled_at = Some(Instant::now());
+                                Ok(P::cancelled())
+                            }
+                            result = &mut upload => result.map(|()| P::packet_closed(SocksRelayDirection::Downlink)),
+                        }
+                }
+            }
+        }
+    };
+    if let Some(at) = cancelled_at {
+        observe_cancellation_at(report, observer, admitted_at, at);
+    }
+    // Natural EOF joined the current write without submitting a buffered suffix.
+    // Cancellation and hard errors retain the original uncertainty accounting.
+    let at = Instant::now();
+    report.finish_relay(downlink_eof_at, at, admitted_at);
+    observer.observe(AsyncSocksSessionEvent::RelayFinished, at);
+    result
+}
+
