@@ -1324,16 +1324,13 @@ fn merged_183_multiplex_c205_watermarks_udp_xudp_and_vision() {
     reason = "end-to-end SOCKS4/4a/5 and mixed BIND matrix test"
 )]
 fn merged_183_socks_and_mixed_bind() {
-    let p_socks = free_v4_port();
-    let p_socks_nonloop = free_v4_port();
-    let p_socks_range = free_v4_port();
-    let p_socks_any = free_v4_port();
-    let p_socks_disabled = free_v4_port();
-    let p_mixed = free_v4_port();
-
-    // Reserve non-conflicting ephemeral target range ports first by probing free ports.
-    let range_port_a = free_v4_port();
-    let range_port_b = free_v4_port();
+    let reserve_port = |_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let inbounds: [TcpListener; 6] = std::array::from_fn(reserve_port);
+    let bind_range: [TcpListener; 2] = std::array::from_fn(reserve_port);
+    let [p_socks, p_socks_nonloop, p_socks_range, p_socks_any, p_socks_disabled, p_mixed] =
+        inbounds.each_ref().map(|listener| listener.local_addr().unwrap().port());
+    let [range_port_a, range_port_b] =
+        bind_range.each_ref().map(|listener| listener.local_addr().unwrap().port());
 
     let cfg = json!({
         "general": {
@@ -1398,6 +1395,7 @@ fn merged_183_socks_and_mixed_bind() {
     })
     .to_string();
 
+    drop(inbounds);
     let inst = start_native_core(&cfg, None);
 
     // 1. SOCKS5 BIND happy path + DST.PORT mismatch ignored + Reply #1/#2 + bidirectional relay
@@ -1455,6 +1453,7 @@ fn merged_183_socks_and_mixed_bind() {
 
     // 3. Explicit bind port range enforcement
     {
+        drop(bind_range);
         let (ctrl, rep1, bound) = send_socks5_bind_ip(p_socks_range, Ipv4Addr::LOCALHOST, 0);
         assert_eq!(rep1, 0x00);
         assert!(

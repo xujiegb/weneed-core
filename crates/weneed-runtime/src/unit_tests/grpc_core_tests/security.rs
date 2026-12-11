@@ -225,17 +225,48 @@ fn core_security() -> CoreVlessClientConfig {
     CoreVlessClientConfig::new(endpoint, [26, 6, 27], provider, verifier)
 }
 
-fn start_secure_client(value: &Value, listener: TcpListener, outer: Outer) -> CoreInstance {
-    let plan = parse_core_config_json(&value.to_string()).unwrap();
-    let builder = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform(), policy());
-    let prepared = if outer == Outer::Reality {
-        builder.with_vless_client(core_security()).prepare()
-    } else {
-        builder.prepare()
+fn start_secure_client(value: &Value, mut listener: TcpListener, outer: Outer) -> CoreInstance {
+    let mut value = std::borrow::Cow::Borrowed(value);
+    let mut retries_left = 2;
+    loop {
+        let address = listener.local_addr().unwrap();
+        let plan = parse_core_config_json(&value.to_string()).unwrap();
+        let builder = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform(), policy());
+        let prepared = if outer == Outer::Reality {
+            builder.with_vless_client(core_security()).prepare()
+        } else {
+            builder.prepare()
+        }
+        .unwrap();
+        drop(listener);
+
+        match prepared.start() {
+            Ok(client) => return client,
+            Err(error)
+                if retries_left > 0
+                    && matches!(
+                        error.failure(),
+                        crate::CoreStartFailure::NativeRawSocks {
+                            kind: std::io::ErrorKind::AddrInUse
+                        }
+                    )
+                    && error.report().cleanup_failures().is_empty()
+                    && !error.report().cleanup_failures_truncated()
+                    && !error.report().shutdown_bound_exceeded() =>
+            {
+                eprintln!(
+                    "gRPC SOCKS startup at {address} failed: {error:?}; retrying on a fresh port"
+                );
+                retries_left -= 1;
+                listener = reservation();
+                if listener.local_addr().unwrap() == address {
+                    listener = reservation();
+                }
+                value.to_mut()["inbounds"][0]["port"] = json!(listener.local_addr().unwrap().port());
+            }
+            Err(error) => panic!("gRPC SOCKS startup at {address} failed: {error:?}"),
+        }
     }
-    .unwrap();
-    drop(listener);
-    prepared.start().unwrap()
 }
 
 fn values(

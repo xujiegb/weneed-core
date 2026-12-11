@@ -175,8 +175,98 @@ pub(super) fn expect_eof(socket: &mut TcpStream) {
     );
 }
 
+struct ListenerReleaseProbe {
+    address: SocketAddr,
+    #[cfg(target_os = "linux")]
+    inode: u64,
+}
+
+impl ListenerReleaseProbe {
+    fn capture(address: SocketAddr) -> Self {
+        #[cfg(target_os = "linux")]
+        let inode = {
+            let inodes = tcp_listener_inodes(address);
+            let [inode] = inodes.as_slice() else {
+                panic!("expected one TCP listener at {address}, got inodes {inodes:?}");
+            };
+            assert!(
+                owns_socket(*inode),
+                "listener {address} (inode {inode}) is not owned by the test process",
+            );
+            *inode
+        };
+        Self {
+            address,
+            #[cfg(target_os = "linux")]
+            inode,
+        }
+    }
+
+    fn assert_released(&self, label: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            let inode = self.inode;
+            assert!(
+                !tcp_listener_inodes(self.address).contains(&inode),
+                "{label} listener {} is still listening (inode {inode})",
+                self.address,
+            );
+            assert!(
+                !owns_socket(inode),
+                "{label} listener {} still has an open descriptor (inode {inode})",
+                self.address,
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let result = TcpListener::bind(self.address);
+            assert!(
+                result.is_ok(),
+                "{label} listener {} retained: {result:?}",
+                self.address,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_listener_inodes(address: SocketAddr) -> Vec<u64> {
+    let SocketAddr::V4(address) = address else {
+        panic!("gRPC test fixture requires an IPv4 loopback listener: {address}");
+    };
+    let ip = u32::from_ne_bytes(address.ip().octets());
+    let endpoint = format!("{ip:08X}:{:04X}", address.port());
+    std::fs::read_to_string("/proc/self/net/tcp")
+        .expect("read Linux TCP socket table")
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            if fields.get(1) != Some(&endpoint.as_str()) || fields.get(3) != Some(&"0A") {
+                return None;
+            }
+            Some(fields[9].parse().expect("parse TCP listener inode"))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn owns_socket(inode: u64) -> bool {
+    let link = format!("socket:[{inode}]");
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read test process file descriptors")
+        .any(|entry| {
+            let entry = entry.expect("read file descriptor directory entry");
+            match std::fs::read_link(entry.path()) {
+                Ok(target) => target.as_os_str() == link.as_str(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("read file descriptor {}: {error}", entry.path().display()),
+            }
+        })
+}
+
 pub(super) struct Target {
     pub address: SocketAddr,
+    release_probe: ListenerReleaseProbe,
     stop: Arc<AtomicBool>,
     active: Arc<Mutex<Option<TcpStream>>>,
     owner: Option<JoinHandle<()>>,
@@ -209,6 +299,7 @@ impl Target {
     pub fn script(run: impl FnOnce(TcpStream) + Send + 'static) -> Self {
         let listener = reservation();
         let address = listener.local_addr().unwrap();
+        let release_probe = ListenerReleaseProbe::capture(address);
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(Mutex::new(None));
         let thread_stop = Arc::clone(&stop);
@@ -238,6 +329,7 @@ impl Target {
         });
         Self {
             address,
+            release_probe,
             stop,
             active,
             owner: Some(owner),
@@ -246,10 +338,7 @@ impl Target {
 
     pub fn join(mut self) {
         self.owner.take().unwrap().join().unwrap();
-        assert!(
-            TcpListener::bind(self.address).is_ok(),
-            "target listener retained"
-        );
+        self.release_probe.assert_released("target");
     }
 }
 
@@ -303,7 +392,7 @@ pub(super) fn finish_client(
 ) -> Vec<CoreNativeRawSocksSessionRecord> {
     let control = core.control();
     wait_client(&control, expected);
-    let address = core.listener_addrs()[0];
+    let release_probe = ListenerReleaseProbe::capture(core.listener_addrs()[0]);
     let report = core.shutdown().unwrap();
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
     assert!(!report.shutdown_bound_exceeded(), "{report:?}");
@@ -365,10 +454,7 @@ pub(super) fn finish_client(
         );
     }
     eprintln!("GRPC_CLIENT_TERMINAL grpc={grpc:?} reports={records:?}");
-    assert!(
-        TcpListener::bind(address).is_ok(),
-        "client listener retained"
-    );
+    release_probe.assert_released("client");
     records
 }
 
@@ -378,7 +464,7 @@ pub(super) fn finish_server(
     healthy: usize,
 ) -> RawServerAsyncSnapshot {
     let control = core.control();
-    let address = core.listener_addrs()[0];
+    let release_probe = ListenerReleaseProbe::capture(core.listener_addrs()[0]);
     let report = core.shutdown().unwrap();
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
     assert!(!report.shutdown_bound_exceeded(), "{report:?}");
@@ -425,9 +511,6 @@ pub(super) fn finish_server(
         "{snapshot:?}"
     );
     eprintln!("GRPC_SERVER_TERMINAL grpc={grpc:?} snapshot={snapshot:?}");
-    assert!(
-        TcpListener::bind(address).is_ok(),
-        "server listener retained"
-    );
+    release_probe.assert_released("server");
     snapshot
 }
