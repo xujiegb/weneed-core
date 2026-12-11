@@ -63,25 +63,24 @@ pub(super) fn in_buf(addr: usize, bytes: usize, start: usize, end: usize) -> boo
     addr >= start && addr.checked_add(bytes).is_some_and(|last| last <= end)
 }
 
-/// Validates that `ptr` is non-null, aligned for `T`, and wholly within `[start, end)` of
-/// an initialized OS-populated buffer before returning a shared reference.
+/// Validates that `ptr` is non-null and wholly within `[start, end)` of an initialized
+/// OS-populated buffer, then reads `T` with `read_unaligned` (32-bit Windows WOW64
+/// `GetAdaptersAddresses` may place 8-byte-aligned structs like `IP_ADAPTER_ADDRESSES_LH`
+/// at 4-byte-aligned offsets inside the returned buffer).
 ///
 /// # Safety
-/// `[start, end)` must delimit a live, initialized allocation for `'a` containing valid
+/// `[start, end)` must delimit a live, initialized allocation containing valid
 /// bit patterns for `T` at `ptr` (when `ptr` lies within `[start, end)`).
-pub(super) unsafe fn checked_buf_ref<'a, T>(
+pub(super) unsafe fn checked_buf_read<T: Copy>(
     ptr: *const T,
     start: usize,
     end: usize,
-) -> Result<&'a T, &'static str> {
-    if ptr.is_null()
-        || !ptr.is_aligned()
-        || !in_buf(ptr.addr(), size_of::<T>(), start, end)
-    {
-        return Err("Win32 inventory pointer outside buffer or misaligned");
+) -> Result<T, &'static str> {
+    if ptr.is_null() || !in_buf(ptr.addr(), size_of::<T>(), start, end) {
+        return Err("Win32 inventory pointer outside buffer");
     }
-    // SAFETY: Pointer is non-null, aligned, and verified wholly within `[start, end)`.
-    Ok(unsafe { &*ptr })
+    // SAFETY: Pointer is non-null and verified wholly within `[start, end)`.
+    Ok(unsafe { std::ptr::read_unaligned(ptr) })
 }
 
 pub(super) fn fetch_adapters_addresses_buffer(flags: u32) -> Result<Vec<u64>, String> {
@@ -551,7 +550,7 @@ fn collect_adapter_unicast_and_dns_facts(
             return Err("unicast linked-list safety cap exceeded".into());
         }
         // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
-        let item = unsafe { checked_buf_ref::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }?;
+        let item = unsafe { checked_buf_read::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }?;
         let address = address_from_socket_address(&item.Address, start, end);
         let key = format!(
             "{interface_key}:{}:p{}:s{}",
@@ -587,7 +586,7 @@ fn collect_adapter_unicast_and_dns_facts(
             return Err("DNS linked-list safety cap exceeded".into());
         }
         // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
-        let item = unsafe { checked_buf_ref::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>(dns, start, end) }?;
+        let item = unsafe { checked_buf_read::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>(dns, start, end) }?;
         let address = address_from_socket_address(&item.Address, start, end);
         let key = format!(
             "{interface_key}:{}:s{}",
@@ -623,7 +622,7 @@ fn enumerate_adapter_scopes() -> Result<Vec<ScopeSnapshot>, String> {
                 return Err("adapter linked-list safety cap exceeded".into());
             }
             // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
-            let row = unsafe { checked_buf_ref::<IP_ADAPTER_ADDRESSES_LH>(adapter, start, end) }?;
+            let row = unsafe { checked_buf_read::<IP_ADAPTER_ADDRESSES_LH>(adapter, start, end) }?;
             let luid = luid_value(row.Luid);
             // SAFETY: `Anonymous1.Anonymous.IfIndex` is the standard Windows SDK field
             // in the `IP_ADAPTER_ADDRESSES_LH` union populated by `GetAdaptersAddresses`.
@@ -656,7 +655,7 @@ fn enumerate_adapter_scopes() -> Result<Vec<ScopeSnapshot>, String> {
             );
             interfaces.insert(interface_key.clone(), interface);
             collect_adapter_unicast_and_dns_facts(
-                row,
+                &row,
                 &interface_key,
                 if_index,
                 luid,
@@ -957,7 +956,7 @@ fn collect_adapter_ips_and_dns(
             return Err("DNS linked-list safety cap exceeded".into());
         }
         // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
-        let item = unsafe { checked_buf_ref::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>(dns, start, end) }?;
+        let item = unsafe { checked_buf_read::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>(dns, start, end) }?;
         if let Some(ip) = ip_from_socket_address(&item.Address, start, end) {
             dns_servers.push(ip);
         }
@@ -973,7 +972,7 @@ fn collect_adapter_ips_and_dns(
             return Err("unicast linked-list safety cap exceeded".into());
         }
         // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
-        let item = unsafe { checked_buf_ref::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }?;
+        let item = unsafe { checked_buf_read::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }?;
         match ip_from_socket_address(&item.Address, start, end) {
             Some(IpAddr::V4(v4)) => unicast_v4.push(v4),
             Some(IpAddr::V6(v6))
@@ -1015,13 +1014,13 @@ pub fn query_adapter_dns_info() -> Result<Vec<crate::AdapterDnsInfo>, String> {
             return Err("adapter linked-list safety cap exceeded".into());
         }
         // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
-        let row = unsafe { checked_buf_ref::<IP_ADAPTER_ADDRESSES_LH>(adapter, start, end) }?;
+        let row = unsafe { checked_buf_read::<IP_ADAPTER_ADDRESSES_LH>(adapter, start, end) }?;
         let luid = luid_value(row.Luid);
         let AdapterAddressList {
             unicast_v4,
             unicast_v6,
             dns_servers,
-        } = collect_adapter_ips_and_dns(row, start, end)?;
+        } = collect_adapter_ips_and_dns(&row, start, end)?;
         let name = cstr_lossy_bounded(row.AdapterName, start, end);
         let friendly_name = wstr_lossy_bounded(row.FriendlyName, start, end);
         let description = wstr_lossy_bounded(row.Description, start, end);

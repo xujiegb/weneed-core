@@ -522,20 +522,33 @@ impl std::task::Wake for DirectionWake {
     }
 }
 
-fn bound_non_listening_endpoint() -> (socket2::Socket, SocketAddr) {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )
-    .unwrap();
-    socket
-        .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+fn bound_non_listening_endpoint() -> (Option<socket2::Socket>, SocketAddr) {
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        // On BSD/XNU, connecting to a bound-but-not-listening TCP socket silently
+        // drops SYNs instead of sending immediate RST; bind and drop a listener so
+        // the OS immediately replies ECONNREFUSED.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        (None, address)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
         .unwrap();
-    let address = socket.local_addr().unwrap().as_socket().unwrap();
-    // 保持此原始 socket 存活但不 listen，端口不会被其他对象复用；
-    // 放行连接器后执行真正的 OS connect，并取得真实 ConnectionRefused。
-    (socket, address)
+        socket
+            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+            .unwrap();
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        // 保持此原始 socket 存活但不 listen，端口不会被其他对象复用；
+        // 放行连接器后执行真正的 OS connect，并取得真实 ConnectionRefused。
+        (Some(socket), address)
+    }
 }
 
 #[tokio::test]
@@ -554,7 +567,7 @@ async fn one_parent_opening_wakes_distinct_read_write_callers_on_ready_and_failu
                 (Some(server), None, address)
             } else {
                 let (socket, address) = bound_non_listening_endpoint();
-                (None, Some(socket), address)
+                (None, socket, address)
             };
             let mut gated = GatedConnector::new(address);
             let pool = make_pool(Arc::clone(&gated.connector), GrpcCorePolicy {

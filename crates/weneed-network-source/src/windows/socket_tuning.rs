@@ -4,7 +4,7 @@
 //! Windows host interface enumeration, socket tuning, `ConnectEx` TFO, and spoof guard.
 
 use super::{
-    CancelIoEx, CloseHandle, CreateEventW, GetLastError, WaitForSingleObject, checked_buf_ref,
+    CancelIoEx, CloseHandle, CreateEventW, GetLastError, WaitForSingleObject, checked_buf_read,
     cstr_lossy_bounded, fetch_adapters_addresses_buffer, ip_from_socket_address,
     query_adapter_dns_info, wstr_lossy_bounded,
 };
@@ -65,7 +65,7 @@ pub fn query_windows_host_interfaces() -> std::io::Result<Vec<crate::HostInterfa
             ));
         }
         // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
-        let row = unsafe { checked_buf_ref::<IP_ADAPTER_ADDRESSES_LH>(adapter, start, end) }
+        let row = unsafe { checked_buf_read::<IP_ADAPTER_ADDRESSES_LH>(adapter, start, end) }
             .map_err(std::io::Error::other)?;
         let mut ips = Vec::new();
         let mut unicast = row.FirstUnicastAddress.cast_const();
@@ -79,7 +79,7 @@ pub fn query_windows_host_interfaces() -> std::io::Result<Vec<crate::HostInterfa
             }
             // SAFETY: `storage` backing `[start, end)` is live and zero-initialized.
             let item =
-                unsafe { checked_buf_ref::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }
+                unsafe { checked_buf_read::<IP_ADAPTER_UNICAST_ADDRESS_LH>(unicast, start, end) }
                     .map_err(std::io::Error::other)?;
             if let Some(ip) = ip_from_socket_address(&item.Address, start, end) {
                 let keep = match ip {

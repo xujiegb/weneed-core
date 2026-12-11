@@ -123,10 +123,12 @@ jobs:
       - name: Build and test
         shell: bash
         run: |
-          # BSD loopback tests require a second local IPv4 address.
-          if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2[[:space:]]'; then
-            sudo ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
-          fi
+          # BSD loopback tests require additional local IPv4 aliases.
+          for ip in 127.0.0.2 127.0.0.3; do
+            if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+              sudo ifconfig lo0 inet "$ip" netmask 255.255.255.255 alias
+            fi
+          done
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
           cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
           if [[ $FULL_TESTS == true ]]; then
@@ -297,11 +299,13 @@ jobs:
             test -n "$(find "$sysroot/etc/apk/keys" -type f -name '*.pub')"
             apk --root "$sysroot" --arch "$ARCH" --no-scripts add --initdb --no-cache \
               "rust~$RUST_VERSION" gcc g++ musl-dev linux-headers libatomic
-            test "$(apk info -v rust)" = "$(apk --root "$sysroot" info -v rust)"
+            host_rust=$(apk info -d rust | awk 'NR==1 {print $1}')
+            target_rust=$(apk --root "$sysroot" info -d rust | awk 'NR==1 {print $1}')
+            test -n "$host_rust" && test "$host_rust" = "$target_rust"
             target_libdir=$(rustc --print target-libdir --target "$ALPINE_TARGET")
             mkdir -p "$target_libdir"
             cp -a "$sysroot/usr/lib/rustlib/$ALPINE_TARGET/lib/." "$target_libdir/"
-            gcc_archive=$(find "$sysroot/usr/lib/gcc/$ALPINE_TARGET" -name libgcc.a -type f -print -quit)
+            gcc_archive=$(find "$sysroot/usr/lib/gcc/$ALPINE_TARGET" -name libgcc.a -print | head -n 1)
             test -n "$gcc_archive"
             gcc_dir=$(dirname "$gcc_archive")
             case "$ARCH" in
@@ -455,10 +459,12 @@ jobs:
             set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
             CMAKE
             else
-              # BSD loopback tests require a second local IPv4 address.
-              if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2[[:space:]]'; then
-                ifconfig lo0 inet 127.0.0.2/32 alias
-              fi
+              # BSD loopback tests require additional local IPv4 aliases.
+              for ip in 127.0.0.2 127.0.0.3; do
+                if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+                  ifconfig lo0 inet "$ip/32" alias
+                fi
+              done
               rustup component add clippy
               cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
               cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"

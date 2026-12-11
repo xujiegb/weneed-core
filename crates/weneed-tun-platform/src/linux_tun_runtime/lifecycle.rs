@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::*;
 #[cfg(not(target_os = "android"))]
 use super::netlink_cli::{
     LinuxPolicyRouteCtx, apply_linux_auto_redirect, apply_linux_policy_rules,
@@ -9,6 +8,30 @@ use super::netlink_cli::{
     inspect_existing_tun_interface, install_linux_strict_default_reject_routes, run_cmd_in_netns,
     run_ip_in_netns,
 };
+#[cfg(not(target_os = "android"))]
+use super::{
+    Arc, AsFd, AsRawFd, AtomicBool, BTreeSet, ComputedUnixRoutes, FdPacketIo, File, IFF_NO_PI,
+    IFF_TUN, Ipv4Addr, Ipv6Addr, LinuxGnomeProxyRestore, LinuxNetnsHandle, LiveRouteState, Mutex,
+    NativeLogLevel, NativeTunPlan, ROUTE_SYNC_POLL_SLICE, RawFd, SocketAddr,
+    TunDeviceRuntimeOverrides, TunDeviceRuntimeSpec, TunLoopbackPacServer, TunRouteRuleSetSource,
+    build_tun_http_proxy_pac_script, compute_unix_tun_routes, detect_default_ipv4_interface,
+    detect_default_ipv6_interface, dup_fd_cloexec, inspect_tun_fd, open_tun_device,
+    route_rule_set_versions, set_fd_nonblocking, set_if_mtu,
+};
+use super::{
+    CancellationToken, Duration, LinuxSystemTunOwner, Ordering, PreparedLinuxSystemTun,
+    StartedLinuxSystemTun, SystemTunStartError, io, warn_if_tun_unclean,
+};
+
+#[cfg(not(target_os = "android"))]
+struct OpenedLinuxDevice {
+    dev_idx: usize,
+    tun: NativeTunPlan,
+    tun_netns: Option<Arc<LinuxNetnsHandle>>,
+    actual_ifname: String,
+    actual_v4: Vec<(Ipv4Addr, u8)>,
+    actual_v6: Vec<(Ipv6Addr, u8)>,
+}
 
 #[cfg(not(target_os = "android"))]
 type LinuxStartParts<M> = (
@@ -80,15 +103,6 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
             pac_restore: None,
             rollback_cmds: Vec::new(),
         };
-
-        struct OpenedLinuxDevice {
-            dev_idx: usize,
-            tun: NativeTunPlan,
-            tun_netns: Option<Arc<LinuxNetnsHandle>>,
-            actual_ifname: String,
-            actual_v4: Vec<(Ipv4Addr, u8)>,
-            actual_v6: Vec<(Ipv6Addr, u8)>,
-        }
 
         let start_res: io::Result<LinuxStartParts<M>> = (|| {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -341,7 +355,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     if tun.route().strict_route() {
                         install_linux_strict_default_reject_routes(
                             tun_netns.as_deref(),
-                            &tun_netns,
+                            tun_netns.as_ref(),
                             &table_str,
                             &tun,
                             has_v4,
@@ -360,7 +374,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     let rule_idx = effective_linux_rule_index_at(&tun, item.dev_idx);
                     let policy_ctx = LinuxPolicyRouteCtx {
                         netns_ref: tun_netns.as_deref(),
-                        netns: &tun_netns,
+                        netns: tun_netns.as_ref(),
                         table_str: &table_str,
                         rule_idx,
                         has_v4,

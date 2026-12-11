@@ -1,7 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::*;
+use super::NativeTunPlan;
+#[cfg(not(target_os = "android"))]
+use super::{
+    Arc, Command, FakeIpRanges, IpAddr, Ipv4Addr, Ipv6Addr, LinuxNetnsHandle, NativeTunFilterPlan,
+    NativeTunFilterRange, RollbackCommand, Stdio, Write, check_fake_ip_v4_overlap,
+    check_fake_ip_v6_overlap, io, query_linux_interfaces,
+};
 
 #[cfg(not(target_os = "android"))]
 pub(super) fn format_uid_range(r: NativeTunFilterRange) -> String {
@@ -37,7 +43,7 @@ pub(super) fn has_default_capture_for_family(tun: &NativeTunPlan, is_v6: bool) -
 #[cfg(not(target_os = "android"))]
 pub(super) fn push_ip_route_unreachable_default_checked(
     netns_ref: Option<&LinuxNetnsHandle>,
-    netns: &Option<Arc<LinuxNetnsHandle>>,
+    netns: Option<&Arc<LinuxNetnsHandle>>,
     family: &str,
     table_str: &str,
     rollback_cmds: &mut Vec<RollbackCommand>,
@@ -55,7 +61,7 @@ pub(super) fn push_ip_route_unreachable_default_checked(
     ];
     run_ip_in_netns(netns_ref, &replace_args)?;
     rollback_cmds.push(RollbackCommand {
-        netns: netns.clone(),
+        netns: netns.cloned(),
         program: "ip",
         args: vec![
             family.to_owned(),
@@ -75,7 +81,7 @@ pub(super) fn push_ip_route_unreachable_default_checked(
 #[cfg(not(target_os = "android"))]
 pub(super) fn install_linux_strict_default_reject_routes(
     netns_ref: Option<&LinuxNetnsHandle>,
-    netns: &Option<Arc<LinuxNetnsHandle>>,
+    netns: Option<&Arc<LinuxNetnsHandle>>,
     table_str: &str,
     tun: &NativeTunPlan,
     has_v4: bool,
@@ -111,7 +117,7 @@ pub(super) fn install_linux_strict_default_reject_routes(
 #[cfg(not(target_os = "android"))]
 pub(super) fn push_ip_rule_checked(
     netns_ref: Option<&LinuxNetnsHandle>,
-    netns: &Option<Arc<LinuxNetnsHandle>>,
+    netns: Option<&Arc<LinuxNetnsHandle>>,
     family: &str,
     rule_args: &[String],
     rollback_cmds: &mut Vec<RollbackCommand>,
@@ -131,7 +137,7 @@ pub(super) fn push_ip_rule_checked(
     del_args.push("del".to_owned());
     del_args.extend(rule_args.iter().cloned());
     rollback_cmds.push(RollbackCommand {
-        netns: netns.clone(),
+        netns: netns.cloned(),
         program: "ip",
         args: del_args,
     });
@@ -141,7 +147,7 @@ pub(super) fn push_ip_rule_checked(
 #[cfg(not(target_os = "android"))]
 pub(super) fn apply_linux_bypass_rules_for_family(
     netns_ref: Option<&LinuxNetnsHandle>,
-    netns: &Option<Arc<LinuxNetnsHandle>>,
+    netns: Option<&Arc<LinuxNetnsHandle>>,
     family: &str,
     bypass_pref: &str,
     filter: &NativeTunFilterPlan,
@@ -218,7 +224,7 @@ pub(super) fn apply_linux_bypass_rules_for_family(
 #[derive(Clone, Copy)]
 pub(super) struct LinuxPolicyRouteCtx<'a> {
     pub(super) netns_ref: Option<&'a LinuxNetnsHandle>,
-    pub(super) netns: &'a Option<Arc<LinuxNetnsHandle>>,
+    pub(super) netns: Option<&'a Arc<LinuxNetnsHandle>>,
     pub(super) table_str: &'a str,
     pub(super) rule_idx: u32,
     pub(super) has_v4: bool,
@@ -353,7 +359,7 @@ pub(super) fn apply_linux_auto_redirect(
     );
     run_cmd_in_netns(netns_ref, "nft", &["-f", "-"], Some(&script))?;
     rollback_cmds.push(RollbackCommand {
-        netns: netns.clone(),
+        netns: netns.cloned(),
         program: "nft",
         args: vec![
             "delete".to_owned(),
@@ -396,6 +402,9 @@ pub(super) fn apply_linux_auto_redirect(
 }
 
 #[cfg(not(target_os = "android"))]
+pub(super) type ExistingTunInterfaceInfo = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>, u16);
+
+#[cfg(not(target_os = "android"))]
 #[allow(
     clippy::too_many_lines,
     reason = "verifies existing Linux TUN interface flags, IPv4/IPv6 addresses, FakeIP overlap, and MTU together"
@@ -405,7 +414,7 @@ pub(super) fn inspect_existing_tun_interface(
     ifname: &str,
     tun: &NativeTunPlan,
     fake_ip_ranges: &FakeIpRanges,
-) -> io::Result<(Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>, u16)> {
+) -> io::Result<ExistingTunInterfaceInfo> {
     let ifaces = in_tun_netns(netns, query_linux_interfaces)?;
     let iface = ifaces
         .into_iter()

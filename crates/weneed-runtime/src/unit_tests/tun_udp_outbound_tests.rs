@@ -167,7 +167,13 @@ async fn direct_datagrams_empty_large_and_source_filter() {
         network,
     );
     let (mut reader, mut writer) = open(&bundle, address).await.split();
-    for payload in [vec![], b"one datagram".to_vec(), vec![0x3a; 65_507]] {
+    // macOS/FreeBSD default `net.inet.udp.maxdgram` is 9216 bytes.
+    let large_len = if cfg!(any(target_os = "macos", target_os = "freebsd")) {
+        9_000
+    } else {
+        65_507
+    };
+    for payload in [vec![], b"one datagram".to_vec(), vec![0x3a; large_len]] {
         writer.send(&payload).await.unwrap();
         let mut buffer = vec![0; 65_536];
         let (length, from) = server.recv_from(&mut buffer).await.unwrap();

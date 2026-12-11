@@ -1029,8 +1029,14 @@ fn trojan_native_group2_native_udp_full_cone_and_bounds() {
     );
     let big_8193 = vec![0x3Cu8; 8193];
     assert_eq!(udp_direct_echo_retry(udp_in_port, &big_8193), big_8193);
-    let big_64k = vec![0x7Au8; 64000];
-    assert_eq!(udp_direct_echo_retry(udp_in_port, &big_64k), big_64k);
+    // macOS/FreeBSD default `net.inet.udp.maxdgram` is 9216 bytes.
+    let jumbo_len = if cfg!(any(target_os = "macos", target_os = "freebsd")) {
+        9000
+    } else {
+        64000
+    };
+    let big_jumbo = vec![0x7Au8; jumbo_len];
+    assert_eq!(udp_direct_echo_retry(udp_in_port, &big_jumbo), big_jumbo);
 
     // 2b. Raw wire check on Trojan inbound: 0-byte no-op + Full-Cone multi-destination + 8193B on 1 stream.
     let rt = tokio::runtime::Builder::new_current_thread()

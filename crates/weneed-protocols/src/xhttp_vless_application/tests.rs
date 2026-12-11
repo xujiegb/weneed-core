@@ -2433,10 +2433,13 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
         .unwrap();
     assert_eq!(client_report.live_connections(), 0);
     assert_eq!(client_report.live_requests(), 0);
+    let first_outcome = alpn_receiver
+        .recv_timeout(Duration::from_secs(3))
+        .expect("server must record ALPN mismatch before shutdown cancellation");
     cancellation.cancel();
     let server_report = server.join().unwrap();
-    let outcomes = alpn_receiver.try_iter().collect::<Vec<_>>();
-    assert_ne!(outcomes, [] as [bool; 0]);
+    let mut outcomes = vec![first_outcome];
+    outcomes.extend(alpn_receiver.try_iter());
     assert!(outcomes.iter().all(|outcome| *outcome));
     assert_eq!(router.session_count(), 0);
     assert_eq!(server_report.authenticated_completed(), 0);
