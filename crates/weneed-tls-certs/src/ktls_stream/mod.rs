@@ -102,6 +102,10 @@ pub fn ktls_fallback_warning_count() -> usize {
     KTLS_FALLBACK_WARN_COUNT.load(Ordering::SeqCst)
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Userspace variant is kept inline to avoid per-connection heap indirection when kTLS is unavailable"
+)]
 pub enum RxBackend {
     #[cfg(target_os = "linux")]
     Kernel {
@@ -367,7 +371,7 @@ impl ActiveKtlsState {
                                 *close_notify_sent = true;
                                 break;
                             }
-                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                             Err(err) => return Poll::Ready(Err(err)),
                         }
                     }
@@ -860,6 +864,10 @@ fn drain_rustls_plaintext<R: io::Read>(mut reader: R) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "ExtractedSecrets is moved into userspace state on non-Linux and owned/zeroized on Linux"
+)]
 fn finish_activation<IO: 'static>(
     io: &IO,
     probe: TcpProbeFn<IO>,

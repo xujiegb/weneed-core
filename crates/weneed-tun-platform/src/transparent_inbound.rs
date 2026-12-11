@@ -3,6 +3,7 @@
 
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
 use std::collections::{HashMap, VecDeque};
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -10,10 +11,14 @@ use std::os::fd::AsFd;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
 use std::sync::Mutex;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
+use std::time::Duration;
+use std::time::Instant;
 
 use tokio::net::TcpStream;
-use weneed_config_adapter::{InboundAccessControl, RedirectInboundPlan};
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
+use weneed_config_adapter::InboundAccessControl;
+use weneed_config_adapter::RedirectInboundPlan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use weneed_config_adapter::TproxyInboundPlan;
 #[cfg(target_os = "macos")]

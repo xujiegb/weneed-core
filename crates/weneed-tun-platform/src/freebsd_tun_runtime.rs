@@ -258,6 +258,15 @@ fn external_fd_registry() -> &'static Mutex<BTreeMap<String, File>> {
     EXTERNAL_DEVICE_FDS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Validates and prepares FreeBSD system-TUN core runtime components prior to opening `tun` devices.
+///
+/// # Errors
+///
+/// Returns [`SystemTunPrepareError`] if the TUN configuration, FIB plan, DNS settings, or host dry-run fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "validates multi-TUN FreeBSD configuration, FIB plan, addresses, and host dry-run in one transaction"
+)]
 pub fn prepare_freebsd_tun_core_parts<M, E>(
     config: CoreConfigPlan,
     platform: PlatformNetwork,
@@ -335,9 +344,9 @@ where
         let fallback_ifname = format!("tun{dev_idx}");
         let dry_ifname = tun.interface_name().unwrap_or(fallback_ifname.as_str());
         #[cfg(target_os = "freebsd")]
-        let dry_state = sysctls
-            .map(|s| observe_freebsd_host_fib_state(tun, tun.interface_name(), s, None, None))
-            .unwrap_or_default();
+        let dry_state = sysctls.map_or_default(|s| {
+            observe_freebsd_host_fib_state(tun, tun.interface_name(), s, None, None)
+        });
         #[cfg(not(target_os = "freebsd"))]
         let dry_state = FreeBsdHostFibState {
             escape_v4_gateway: Some("192.0.2.1".to_owned()),
@@ -557,7 +566,21 @@ fn run_freebsd_cmd(program: &str, args: &[String], stdin_data: Option<&str>) -> 
     Ok(())
 }
 
+type FreeBsdStartParts<M> = (
+    tokio::runtime::Runtime,
+    Box<dyn StartedSystemTunCore>,
+    Box<[SocketAddr]>,
+    Box<[SocketAddr]>,
+    M,
+    Arc<crate::LogRuntime>,
+);
+
 impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
+    /// Opens the prepared FreeBSD `tun` devices, applies FIB routes/PAC, and starts the core.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SystemTunStartError`] if startup is cancelled or any OS/runtime mutation fails.
     #[allow(
         clippy::too_many_lines,
         reason = "transacted FreeBSD TUN startup keeps rollback steps paired with every OS mutation"
@@ -585,14 +608,7 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
             teardown_steps: Vec::new(),
         };
 
-        let start_res: io::Result<(
-            tokio::runtime::Runtime,
-            Box<dyn StartedSystemTunCore>,
-            Box<[SocketAddr]>,
-            Box<[SocketAddr]>,
-            M,
-            Arc<crate::LogRuntime>,
-        )> = (|| {
+        let start_res: io::Result<FreeBsdStartParts<M>> = (|| {
             let sysctls = query_freebsd_fib_sysctls()?;
             let mut specs = Vec::with_capacity(devices.len());
             let mut attach_escape_fib: Option<u32> = None;

@@ -10,7 +10,20 @@ use super::netlink_cli::{
     run_ip_in_netns,
 };
 
+#[cfg(not(target_os = "android"))]
+type LinuxStartParts<M> = (
+    Box<[SocketAddr]>,
+    Box<[SocketAddr]>,
+    M,
+    Arc<crate::LogRuntime>,
+);
+
 impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
+    /// Opens the prepared Linux TUN devices, applies routes/policy/PAC, and starts the core.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SystemTunStartError`] if startup is cancelled or any OS/runtime mutation fails.
     pub fn start(
         self,
         cancellation: &CancellationToken,
@@ -77,12 +90,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
             actual_v6: Vec<(Ipv6Addr, u8)>,
         }
 
-        let start_res: io::Result<(
-            Box<[SocketAddr]>,
-            Box<[SocketAddr]>,
-            M,
-            Arc<crate::LogRuntime>,
-        )> = (|| {
+        let start_res: io::Result<LinuxStartParts<M>> = (|| {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let mut dup_tracker = crate::tun_device_verify::TunDuplicateDeviceTracker::default();
             let mut opened = Vec::with_capacity(devices.len());
@@ -430,14 +438,11 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                 })
             }
             Err(error) => {
-                let kind = if error.kind() == io::ErrorKind::Interrupted
-                    && cancellation.is_cancelled()
-                {
+                if error.kind() == io::ErrorKind::Interrupted && cancellation.is_cancelled() {
                     let _ = owner.shutdown();
                     return Err(SystemTunStartError::Cancelled);
-                } else {
-                    error.kind()
-                };
+                }
+                let kind = error.kind();
                 let _ = owner.shutdown();
                 Err(SystemTunStartError::Io { kind })
             }
@@ -574,6 +579,7 @@ fn run_linux_live_route_sync_loop(args: LinuxLiveRouteSyncArgs) {
 }
 
 impl LinuxSystemTunOwner {
+    #[must_use]
     pub fn is_finished(&self) -> bool {
         self.core.as_ref().is_some_and(|c| c.is_finished())
     }

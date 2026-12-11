@@ -277,7 +277,8 @@ fn decompress_gzip_bounded(input: &[u8], max_out: u64) -> Result<Vec<u8>, String
             .checked_add(8)
             .ok_or_else(|| "gzip trailer offset overflow".to_owned())?;
         // RFC 1952 GZIP ISIZE is defined modulo 2^32.
-        let actual_isize = u32::try_from(member.len() & 0xffff_ffff).unwrap_or(0);
+        let actual_isize =
+            u32::try_from(u64::try_from(member.len()).unwrap_or(0) & 0xffff_ffff).unwrap_or(0);
         if crc32_ieee(&member) != expected_crc || actual_isize != expected_isize {
             return Err("gzip member CRC32 or ISIZE mismatch".to_owned());
         }

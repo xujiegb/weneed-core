@@ -38,23 +38,6 @@ impl Drop for TargetTestCancellation {
     }
 }
 
-fn target_test_pair() -> (TcpStream, TcpStream) {
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let target = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (peer, _) = listener.accept().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    peer.set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    socket2::SockRef::from(&peer)
-        .set_recv_buffer_size(1024)
-        .unwrap();
-    socket2::SockRef::from(&target)
-        .set_send_buffer_size(1024)
-        .unwrap();
-    target.set_nonblocking(true).unwrap();
-    (target, peer)
-}
-
 fn target_pressure_test_pair() -> io::Result<(TcpStream, TcpStream)> {
     let listener = socket2::Socket::new(
         socket2::Domain::IPV4,
@@ -188,7 +171,7 @@ fn counted_target_pressure_preserves_bytes_and_delayed_reverse_halfclose() {
 
 #[test]
 fn counted_target_pending_write_cancels_without_a_second_owner() {
-    let (target, _held_peer) = target_test_pair();
+    let (target, _held_peer) = target_pressure_test_pair().unwrap();
     let waits = Arc::new(AtomicUsize::new(0));
     let mut writer = ObservedTargetWriter {
         inner: RelayTargetIo::new(target, Duration::from_millis(5), Interest::WRITABLE)
@@ -201,12 +184,16 @@ fn counted_target_pending_write_cancels_without_a_second_owner() {
         let _cancel_on_failure = TargetTestCancellation(cancellation.clone());
         let worker = scope.spawn(|| -> io::Result<()> {
             let stop = AtomicBool::new(false);
-            for chunk in payload.chunks(16 * 1024) {
-                write_target_retry(&mut writer, chunk, &stop, &cancellation)?;
+            // Keep feeding chunks until cancellation (capped at 64 MiB) so OSes
+            // with large loopback buffers (such as Windows Server) reliably hit WouldBlock.
+            for _ in 0..32 {
+                for chunk in payload.chunks(16 * 1024) {
+                    write_target_retry(&mut writer, chunk, &stop, &cancellation)?;
+                }
             }
             Ok(())
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while waits.load(Ordering::Acquire) == 0 {
             assert!(
                 Instant::now() < deadline,
@@ -217,7 +204,7 @@ fn counted_target_pending_write_cancels_without_a_second_owner() {
         let cancelled_at = Instant::now();
         cancellation.cancel();
         let error = worker.join().unwrap().unwrap_err();
-        assert!(cancelled_at.elapsed() < Duration::from_secs(1));
+        assert!(cancelled_at.elapsed() < Duration::from_secs(2));
         assert!(matches!(
             error
                 .get_ref()

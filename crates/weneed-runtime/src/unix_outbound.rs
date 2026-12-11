@@ -26,6 +26,10 @@ pub(crate) use weneed_protocols::policy_types::UnixDialBuffers;
 /// Connects an outbound `AF_UNIX` stream socket (filesystem path or Linux/Android `@`/`@@` abstract)
 /// under `PathLease` admission and absolute `(deadline, cancel)` lifetime.
 #[cfg(all(unix, feature = "experimental-vless-raw-async"))]
+#[allow(
+    clippy::too_many_lines,
+    reason = "keeps Unix domain socket PathLease admission, connect, and deadline checks in one sequential flow"
+)]
 pub(crate) async fn connect_outbound_unix_stream(
     platform: &PlatformNetwork,
     path: &str,
@@ -156,22 +160,20 @@ fn connect_filesystem_unix_nonblocking(
         let _ = socket.set_send_buffer_size(tx);
     }
     let addr = socket2::SockAddr::unix(path)?;
-    match socket.connect(&addr) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(err) => {
-            // Non-blocking AF_UNIX connect on Unix platforms may also report EINPROGRESS (36 on BSD/Darwin, 115 on Linux).
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-            const EINPROGRESS_ERR: i32 = 36;
-            #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "mips", target_arch = "mips64")))]
-            const EINPROGRESS_ERR: i32 = 150;
-            #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips64"))))]
-            const EINPROGRESS_ERR: i32 = 115;
-            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "linux", target_os = "android")))]
-            const EINPROGRESS_ERR: i32 = 115;
-            if err.raw_os_error() != Some(EINPROGRESS_ERR) {
-                return Err(err);
-            }
+    if let Err(err) = socket.connect(&addr)
+        && err.kind() != std::io::ErrorKind::WouldBlock
+    {
+        // Non-blocking AF_UNIX connect on Unix platforms may also report EINPROGRESS (36 on BSD/Darwin, 115 on Linux).
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const EINPROGRESS_ERR: i32 = 36;
+        #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "mips", target_arch = "mips64")))]
+        const EINPROGRESS_ERR: i32 = 150;
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips64"))))]
+        const EINPROGRESS_ERR: i32 = 115;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "linux", target_os = "android")))]
+        const EINPROGRESS_ERR: i32 = 115;
+        if err.raw_os_error() != Some(EINPROGRESS_ERR) {
+            return Err(err);
         }
     }
     Ok(std::os::unix::net::UnixStream::from(socket))

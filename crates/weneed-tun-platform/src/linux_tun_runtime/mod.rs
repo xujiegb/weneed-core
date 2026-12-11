@@ -212,6 +212,15 @@ fn route_err_static(err: &UnixRouteComputeError) -> &'static str {
     }
 }
 
+/// Validates and prepares Linux system-TUN core runtime components prior to opening `/dev/net/tun`.
+///
+/// # Errors
+///
+/// Returns [`SystemTunPrepareError`] if the TUN configuration, netns setup, routes, DNS settings, or host dry-run fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "validates multi-TUN Linux configuration, netns, routes, and host dry-run in one transaction"
+)]
 pub fn prepare_linux_tun_core_parts<M, E>(
     config: CoreConfigPlan,
     platform: PlatformNetwork,

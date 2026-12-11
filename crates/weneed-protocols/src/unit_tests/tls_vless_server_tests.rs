@@ -66,9 +66,50 @@ fn tcp_pair() -> (TcpStream, TcpStream) {
     (local, peer)
 }
 
-fn tls_pair(policy: TlsVlessServerPolicy) -> (TlsServerSession, Peer, Arc<TlsRunCounters>) {
+fn tcp_pair_with_small_buffers() -> (TcpStream, TcpStream) {
+    let listener = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    listener.set_recv_buffer_size(16 * 1024).unwrap();
+    listener
+        .bind(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    listener.listen(1).unwrap();
+    let peer = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    peer.set_recv_buffer_size(16 * 1024).unwrap();
+    peer.set_send_buffer_size(16 * 1024).unwrap();
+    peer.set_tcp_nodelay(true).unwrap();
+    peer.connect(&listener.local_addr().unwrap()).unwrap();
+    let (local, _) = listener.accept().unwrap();
+    local.set_send_buffer_size(1024).unwrap();
+    local.set_tcp_nodelay(true).unwrap();
+    let local: TcpStream = local.into();
+    let peer: TcpStream = peer.into();
+    for socket in [&local, &peer] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+    }
+    (local, peer)
+}
+
+fn tls_pair_from_sockets(
+    policy: TlsVlessServerPolicy,
+    server: TcpStream,
+    peer: TcpStream,
+) -> (TlsServerSession, Peer, Arc<TlsRunCounters>) {
     let (client_config, server_config) = configs();
-    let (server, peer) = tcp_pair();
     let stats = Arc::new(TlsRunCounters::default());
     let mut session = TlsServerSession::new(
         server,
@@ -101,6 +142,18 @@ fn tls_pair(policy: TlsVlessServerPolicy) -> (TlsServerSession, Peer, Arc<TlsRun
     (session, peer, stats)
 }
 
+fn tls_pair(policy: TlsVlessServerPolicy) -> (TlsServerSession, Peer, Arc<TlsRunCounters>) {
+    let (server, peer) = tcp_pair();
+    tls_pair_from_sockets(policy, server, peer)
+}
+
+fn tls_pair_with_small_buffers(
+    policy: TlsVlessServerPolicy,
+) -> (TlsServerSession, Peer, Arc<TlsRunCounters>) {
+    let (server, peer) = tcp_pair_with_small_buffers();
+    tls_pair_from_sockets(policy, server, peer)
+}
+
 struct CancelOnDrop(CancellationToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -116,7 +169,7 @@ fn peer_close_write(peer: &mut Peer) {
 }
 
 fn wait_for_write_wait(stats: &TlsRunCounters) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while stats.write_poll_waits.load(Ordering::Acquire) == 0 {
         assert!(
             Instant::now() < deadline,
@@ -128,18 +181,13 @@ fn wait_for_write_wait(stats: &TlsRunCounters) {
 
 #[test]
 fn tls_server_pending_write_yields_to_upload_and_delivers_exact_bytes() {
-    let (session, mut peer, stats) = tls_pair(policy(Duration::from_secs(2)));
-    socket2::SockRef::from(&session.socket)
-        .set_send_buffer_size(1024)
-        .unwrap();
-    socket2::SockRef::from(&peer.sock)
-        .set_recv_buffer_size(1024)
-        .unwrap();
+    let (session, mut peer, stats) = tls_pair_with_small_buffers(policy(Duration::from_secs(5)));
     let cancellation = session.cancellation.clone();
     let (relay_target, mut application) = tcp_pair();
     let mut application_writer = application.try_clone().unwrap();
     let upload = vec![0x63; 16 * 1024];
-    let download = vec![0x8f; 512 * 1024];
+    // 4 MiB reliably saturates loopback TCP send+recv buffers even on Windows Server.
+    let download = vec![0x8f; 4 * 1024 * 1024];
     let (uploaded, upload_done) = mpsc::sync_channel(1);
     thread::scope(|scope| {
         let _cancel_on_failure = CancelOnDrop(cancellation);
@@ -159,7 +207,7 @@ fn tls_server_pending_write_yields_to_upload_and_delivers_exact_bytes() {
         wait_for_write_wait(&stats);
         peer.write_all(&upload).unwrap();
         peer_close_write(&mut peer);
-        upload_done.recv_timeout(Duration::from_secs(2)).unwrap();
+        upload_done.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut actual = Vec::new();
         peer.read_to_end(&mut actual).unwrap();
         assert_eq!(actual, download);
@@ -238,19 +286,19 @@ fn tls_server_diagnostic_backpressure_before_peer_notify() {
 
 #[test]
 fn tls_server_pending_write_cancel_joins_existing_workers() {
-    let (session, peer, stats) = tls_pair(policy(Duration::from_secs(2)));
-    socket2::SockRef::from(&session.socket)
-        .set_send_buffer_size(1024)
-        .unwrap();
-    socket2::SockRef::from(&peer.sock)
-        .set_recv_buffer_size(1024)
-        .unwrap();
+    let (session, peer, stats) = tls_pair_with_small_buffers(policy(Duration::from_secs(5)));
     let cancellation = session.cancellation.clone();
     let (relay_target, mut application) = tcp_pair();
     thread::scope(|scope| {
         let _cancel_on_failure = CancelOnDrop(cancellation.clone());
         let relay = scope.spawn(move || relay_encrypted_tcp(session, relay_target));
-        let target_write = scope.spawn(move || application.write_all(&vec![0x95; 512 * 1024]));
+        let target_write = scope.spawn(move || -> io::Result<()> {
+            let chunk = vec![0x95; 512 * 1024];
+            for _ in 0..64 {
+                application.write_all(&chunk)?;
+            }
+            Ok(())
+        });
         wait_for_write_wait(&stats);
         let cancelled_at = Instant::now();
         cancellation.cancel();

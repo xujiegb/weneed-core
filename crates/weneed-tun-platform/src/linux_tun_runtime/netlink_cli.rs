@@ -396,6 +396,10 @@ pub(super) fn apply_linux_auto_redirect(
 }
 
 #[cfg(not(target_os = "android"))]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies existing Linux TUN interface flags, IPv4/IPv6 addresses, FakeIP overlap, and MTU together"
+)]
 pub(super) fn inspect_existing_tun_interface(
     netns: Option<&LinuxNetnsHandle>,
     ifname: &str,

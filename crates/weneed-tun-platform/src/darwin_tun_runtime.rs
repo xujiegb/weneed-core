@@ -7,6 +7,7 @@
 //! (`PiHeaderFlavor::Darwin`, multi-TUN, multi-CIDR `ifconfig` aliases, `/sbin/route`, `scutil`).
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -159,9 +160,9 @@ pub(crate) fn resolve_ios_packet_flow_device(
     let (flow_io, host_v4, host_v6) = take_or_attach_ios_packet_flow(tun.tag())?;
     let cfg_v4 = tun.ipv4_addresses();
     let cfg_v6 = tun.ipv6_addresses();
-    let (resolved_v4, resolved_v6) = if cfg_v4.is_empty() && cfg_v6.is_empty() {
-        (host_v4, host_v6)
-    } else if cfg_v4 == host_v4.as_slice() && cfg_v6 == host_v6.as_slice() {
+    let (resolved_v4, resolved_v6) = if (cfg_v4.is_empty() && cfg_v6.is_empty())
+        || (cfg_v4 == host_v4.as_slice() && cfg_v6 == host_v6.as_slice())
+    {
         (host_v4, host_v6)
     } else {
         return Err(io::Error::new(
@@ -302,14 +303,13 @@ fn build_darwin_scutil_dns_script(
             .join(" ")
     );
     if !match_domains.is_empty() {
-        script.push_str(&format!(
-            "d.add SupplementalMatchDomains * {}\n",
+        let _ = writeln!(
+            script,
+            "d.add SupplementalMatchDomains * {}",
             match_domains.join(" ")
-        ));
+        );
     }
-    script.push_str(&format!(
-        "set State:/Network/Service/weneed-{ifname}/DNS\nquit\n"
-    ));
+    let _ = writeln!(script, "set State:/Network/Service/weneed-{ifname}/DNS\nquit");
     script
 }
 
@@ -322,17 +322,25 @@ fn build_darwin_scutil_proxies_script(
         "d.init\nd.add ProxyAutoConfigEnable # 1\nd.add ProxyAutoConfigURLString {pac_url}\n"
     );
     if !bypass_domains.is_empty() {
-        script.push_str(&format!(
-            "d.add ExceptionsList * {}\n",
+        let _ = writeln!(
+            script,
+            "d.add ExceptionsList * {}",
             bypass_domains.join(" ")
-        ));
+        );
     }
-    script.push_str(&format!(
-        "set State:/Network/Service/weneed-{ifname}/Proxies\nquit\n"
-    ));
+    let _ = writeln!(script, "set State:/Network/Service/weneed-{ifname}/Proxies\nquit");
     script
 }
 
+/// Validates and prepares Darwin system-TUN core runtime components prior to opening `utun` devices.
+///
+/// # Errors
+///
+/// Returns [`SystemTunPrepareError`] if the TUN configuration, routes, DNS settings, or host dry-run fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "validates multi-TUN Darwin configuration, addresses, routes, and host dry-run in one transaction"
+)]
 pub fn prepare_darwin_tun_core_parts<M, E>(
     config: CoreConfigPlan,
     platform: PlatformNetwork,
@@ -547,7 +555,21 @@ fn run_darwin_cmd(program: &str, args: &[&str], stdin_data: Option<&str>) -> io:
     Ok(())
 }
 
+type DarwinStartParts<M> = (
+    tokio::runtime::Runtime,
+    Box<dyn StartedSystemTunCore>,
+    Box<[SocketAddr]>,
+    Box<[SocketAddr]>,
+    M,
+    Arc<crate::LogRuntime>,
+);
+
 impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
+    /// Opens the prepared Darwin `utun` / `PacketFlow` devices, applies routes/DNS/PAC, and starts the core.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SystemTunStartError`] if startup is cancelled or any OS/runtime mutation fails.
     #[allow(
         clippy::too_many_lines,
         reason = "transacted Darwin utun startup keeps rollback commands paired with every OS mutation"
@@ -574,14 +596,7 @@ impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
             rollback_cmds: Vec::new(),
         };
 
-        let start_res: io::Result<(
-            tokio::runtime::Runtime,
-            Box<dyn StartedSystemTunCore>,
-            Box<[SocketAddr]>,
-            Box<[SocketAddr]>,
-            M,
-            Arc<crate::LogRuntime>,
-        )> = (|| {
+        let start_res: io::Result<DarwinStartParts<M>> = (|| {
             let mut specs = Vec::with_capacity(devices.len());
             let mut primary_scutil_ifname: Option<String> = None;
             let mut dup_tracker = TunDuplicateDeviceTracker::default();
@@ -876,10 +891,10 @@ impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
                     NativeTunDnsMode::Native | NativeTunDnsMode::SystemAndHijack
                 ) && !tun.published_dns_ips().is_empty()
                 {
-                    let match_domains = if !tun.route().auto_route() {
-                        tun.platform_http_proxy_match_domains().unwrap_or(&[])
-                    } else {
+                    let match_domains = if tun.route().auto_route() {
                         &[]
+                    } else {
+                        tun.platform_http_proxy_match_domains().unwrap_or(&[])
                     };
                     let script = build_darwin_scutil_dns_script(
                         &actual_ifname,
