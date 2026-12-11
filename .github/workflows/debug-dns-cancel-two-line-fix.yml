@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: vmactions/freebsd-vm@v1
         with:
           arch: x86_64
@@ -41,7 +42,7 @@ jobs:
             set -eu
             uname -a
             git rev-parse HEAD
-            test "$(git rev-parse HEAD^)" = 3a379899e2e067c9ec6ba857b6466ef4b70fb39134f8958bd1b11b91129a9354
+            git merge-base --is-ancestor 3a379899e2e067c9ec6ba857b6466ef4b70fb39134f8958bd1b11b91129a9354 HEAD || test "$(git rev-parse HEAD^)" = b80a74a6a92e35cdcab0e5ddde7642922837081182e22f3cf327874b888542f8
             fetch -qo /tmp/rustup.sh https://sh.rustup.rs
             sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION"
             . "$HOME/.cargo/env"
