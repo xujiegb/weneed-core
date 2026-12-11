@@ -485,9 +485,9 @@ jobs:
             rustup component add clippy
             cargo clippy "$@" --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
             if [ "$TARGET" = "$host" ]; then
-              cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
+              CARGO_BUILD_JOBS=1 cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
               if [ "$FULL_TESTS" = true ]; then
-                cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
+                CARGO_BUILD_JOBS=1 cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
               fi
             fi
             cargo build "$@" --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"

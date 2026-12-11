@@ -55,8 +55,7 @@ impl Resolver for NoDns {
 }
 
 fn free_v4_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    crate::test_ports::free_v4_tcp_port()
 }
 
 fn permissive_platform() -> PlatformNetwork {

@@ -364,7 +364,7 @@ fn mixed_dns_cancelled_late_answer_does_not_warm_cache_and_next_request_recovers
     let listener = reservation();
     let address = listener.local_addr().unwrap();
     let mut value = configured_value(address, raw.local_addr().unwrap(), dns.address, "AsIs");
-    value["dns"]["resolvers"][0]["timeoutSecs"] = json!(2);
+    value["dns"]["resolvers"][0]["timeoutSecs"] = json!(10);
     let core = configured_start(&value, listener);
     let request = begin_connect(address, DNS_DOMAIN, target.local_addr().unwrap().port());
     seen.recv_timeout(BOUND).unwrap();
@@ -408,7 +408,7 @@ fn mixed_scope_configured_route_answer_cannot_publish_after_resolver_view_change
         dns.address,
         "IPOnDemand",
     );
-    value["dns"]["resolvers"][0]["timeoutSecs"] = json!(2);
+    value["dns"]["resolvers"][0]["timeoutSecs"] = json!(10);
     let source = EventSource::new(1);
     let prepared = ConfiguredCoreInstanceBuilder::new(
         parse_native_config_json(&value.to_string()).unwrap(),

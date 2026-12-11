@@ -64,33 +64,16 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    crate::test_ports::free_v4_tcp_port()
 }
 
 fn free_v4_tcp_udp_port() -> u16 {
-    let mut held = Vec::new();
-    for _ in 0..2048 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-        held.push(tcp);
-    }
-    panic!("failed to allocate a port available on both TCP and UDP");
+    crate::test_ports::free_v4_tcp_udp_port()
 }
 
 #[cfg(feature = "tun-tcp")]
 fn free_v4_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    crate::test_ports::free_v4_udp_port()
 }
 
 fn encode_pem(label: &str, der: &[u8]) -> String {

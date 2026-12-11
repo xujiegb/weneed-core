@@ -21,19 +21,11 @@ use crate::{
 };
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    crate::test_ports::free_v4_tcp_port()
 }
 
 fn free_v6_port() -> u16 {
-    TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    crate::test_ports::free_v6_tcp_port()
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {

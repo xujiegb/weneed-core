@@ -42,9 +42,9 @@ pub struct AsyncPolicyMonitor {
     pub(super) rate_limiter: Option<Arc<PolicyRateLimiter>>,
     pub(super) timeouts: Option<EffectiveStreamTimeouts>,
     pub(super) started_at: Instant,
-    pub(super) last_activity_ms: AtomicU64,
-    pub(super) uplink_eof_ms: AtomicU64,
-    pub(super) downlink_eof_ms: AtomicU64,
+    pub(super) last_activity_ns: AtomicU64,
+    pub(super) uplink_eof_ns: AtomicU64,
+    pub(super) downlink_eof_ns: AtomicU64,
     pub(super) notify: Notify,
 }
 
@@ -64,9 +64,9 @@ impl AsyncPolicyMonitor {
             rate_limiter,
             timeouts,
             started_at: Instant::now(),
-            last_activity_ms: AtomicU64::new(0),
-            uplink_eof_ms: AtomicU64::new(Self::EOF_NONE),
-            downlink_eof_ms: AtomicU64::new(Self::EOF_NONE),
+            last_activity_ns: AtomicU64::new(0),
+            uplink_eof_ns: AtomicU64::new(Self::EOF_NONE),
+            downlink_eof_ns: AtomicU64::new(Self::EOF_NONE),
             notify: Notify::new(),
         }
     }
@@ -93,13 +93,15 @@ impl AsyncPolicyMonitor {
         }
     }
 
-    pub(super) fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    pub(super) fn elapsed_ns(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_nanos())
+            .unwrap_or(Self::EOF_NONE - 1)
+            .min(Self::EOF_NONE - 1)
     }
 
     pub fn record_activity(&self) {
-        self.last_activity_ms
-            .store(self.elapsed_ms(), Ordering::Release);
+        self.last_activity_ns
+            .store(self.elapsed_ns(), Ordering::Release);
         if let Some(admitted) = &self.admitted {
             admitted.touch_activity();
         }
@@ -107,10 +109,10 @@ impl AsyncPolicyMonitor {
     }
 
     pub fn record_eof(&self, direction: SocksRelayDirection) {
-        let now = self.elapsed_ms();
+        let now = self.elapsed_ns();
         match direction {
             SocksRelayDirection::Uplink => {
-                let _ = self.uplink_eof_ms.compare_exchange(
+                let _ = self.uplink_eof_ns.compare_exchange(
                     Self::EOF_NONE,
                     now,
                     Ordering::AcqRel,
@@ -118,7 +120,7 @@ impl AsyncPolicyMonitor {
                 );
             }
             SocksRelayDirection::Downlink => {
-                let _ = self.downlink_eof_ms.compare_exchange(
+                let _ = self.downlink_eof_ns.compare_exchange(
                     Self::EOF_NONE,
                     now,
                     Ordering::AcqRel,
@@ -127,6 +129,25 @@ impl AsyncPolicyMonitor {
             }
         }
         self.notify.notify_waiters();
+    }
+
+    /// Records a directional EOF unless an equal-or-tighter transport close/drain
+    /// budget already governs the remaining half-open phase.
+    pub fn record_eof_with_transport_budget(
+        &self,
+        direction: SocksRelayDirection,
+        transport_budget: Option<Duration>,
+    ) {
+        if let Some(budget) = transport_budget {
+            let policy_limit = self.timeouts.as_ref().and_then(|t| match direction {
+                SocksRelayDirection::Downlink => t.uplink_only,
+                SocksRelayDirection::Uplink => t.downlink_only,
+            });
+            if policy_limit.is_some_and(|limit| limit >= budget) {
+                return;
+            }
+        }
+        self.record_eof(direction);
     }
 
     pub async fn wait_cancelled_or_timed_out(&self) {
@@ -138,25 +159,25 @@ impl AsyncPolicyMonitor {
             }
             let mut next_sleep: Option<Duration> = None;
             if let Some(timeouts) = self.timeouts.as_ref() {
-                let now = self.elapsed_ms();
-                let mut check = |since_ms: u64, budget: Option<Duration>| {
+                let now = self.elapsed_ns();
+                let mut check = |since_ns: u64, budget: Option<Duration>| {
                     if let Some(limit) = budget {
-                        let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-                        let rem = limit_ms.saturating_sub(now.saturating_sub(since_ms));
-                        let rem_dur = Duration::from_millis(rem);
+                        let limit_ns = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+                        let rem = limit_ns.saturating_sub(now.saturating_sub(since_ns));
+                        let rem_dur = Duration::from_nanos(rem);
                         next_sleep =
                             Some(next_sleep.map_or(rem_dur, |cur: Duration| cur.min(rem_dur)));
                     }
                 };
                 check(
-                    self.last_activity_ms.load(Ordering::Acquire),
+                    self.last_activity_ns.load(Ordering::Acquire),
                     timeouts.conn_idle,
                 );
-                let dl_eof = self.downlink_eof_ms.load(Ordering::Acquire);
+                let dl_eof = self.downlink_eof_ns.load(Ordering::Acquire);
                 if dl_eof != Self::EOF_NONE {
                     check(dl_eof, timeouts.uplink_only);
                 }
-                let ul_eof = self.uplink_eof_ms.load(Ordering::Acquire);
+                let ul_eof = self.uplink_eof_ns.load(Ordering::Acquire);
                 if ul_eof != Self::EOF_NONE {
                     check(ul_eof, timeouts.downlink_only);
                 }

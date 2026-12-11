@@ -22,6 +22,8 @@ struct DrainState {
 }
 
 impl GrpcResponseDrainBudget {
+    pub const TIMEOUT: Duration = Duration::from_secs(5);
+
     pub fn new(facts: Arc<RawSessionFacts>) -> Self {
         Self(Arc::new(DrainState {
             deadline: OnceLock::new(),
@@ -34,7 +36,7 @@ impl GrpcResponseDrainBudget {
         if self
             .0
             .deadline
-            .set(Instant::now() + Duration::from_secs(5))
+            .set(Instant::now() + Self::TIMEOUT)
             .is_ok()
         {
             self.0.started.notify_waiters();

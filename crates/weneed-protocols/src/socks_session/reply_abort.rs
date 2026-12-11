@@ -382,7 +382,6 @@ pub(super) fn write_windows_connect_reply<
 pub(super) fn write_initial_payload(
     target: &mut EstablishedTcpWriteHalf,
     payload: &[u8],
-    poll_interval: Duration,
     cancellation: &CancellationToken,
     abort: &RelayAbort,
     committed: &mut usize,
@@ -393,33 +392,6 @@ pub(super) fn write_initial_payload(
     }
     if payload.is_empty() {
         return Ok(InitialPayloadControl::Complete);
-    }
-    if let Err(error) = target.set_poll_interval(poll_interval) {
-        abort.record_io(
-            SocksRelayIoStage::InitialTimeout,
-            SocksRelayDirection::Uplink,
-            SocksRelayOperation::SetTimeout,
-            &error,
-            cancellation,
-        );
-        #[cfg(feature = "experimental-h1-async-client")]
-        abort.observe_sync_io(
-            H1SyncRelayPosition {
-                stage: "initial_set_write_timeout",
-                direction: Some(SocksRelayDirection::Uplink),
-                offered: Some(payload.len()),
-                committed: Some(0),
-            },
-            &error,
-            cancellation,
-        );
-        if cancellation.is_cancelled() {
-            return Ok(InitialPayloadControl::Cancelled);
-        }
-        return Err(SocksSessionError::InitialPayloadTimeoutControl {
-            committed: 0,
-            kind: error.kind(),
-        });
     }
     write_initial_payload_bytes(target, payload, cancellation, abort, committed)
 }

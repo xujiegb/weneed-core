@@ -412,11 +412,17 @@ where
             if end == UploadReadEnd::FrontendEof {
                 upload_eof_at = Some(Instant::now());
                 #[cfg(feature = "transport-ws")]
-                if let Some(budget) = &close_budget {
+                let transport_budget = close_budget.as_ref().map(|budget| {
                     budget.begin();
-                }
+                    budget.timeout()
+                });
+                #[cfg(not(feature = "transport-ws"))]
+                let transport_budget = None;
                 if let Some(p) = policy {
-                    p.record_eof(SocksRelayDirection::Uplink);
+                    p.record_eof_with_transport_budget(
+                        SocksRelayDirection::Uplink,
+                        transport_budget,
+                    );
                 }
             }
             upload_end = Some(writer.finish_upload().await.map_err(|error| {
@@ -442,19 +448,31 @@ where
             .await?;
             let at = Instant::now();
             downlink_eof_at = Some(at);
-            if response_terminal {
+            let transport_budget = if response_terminal {
                 #[cfg(feature = "transport-grpc")]
-                if let Some(budget) = &response_drain {
+                let grpc_budget = response_drain.as_ref().map(|budget| {
                     budget.begin();
-                }
+                    crate::grpc_response_drain::GrpcResponseDrainBudget::TIMEOUT
+                });
+                #[cfg(not(feature = "transport-grpc"))]
+                let grpc_budget: Option<std::time::Duration> = None;
                 #[cfg(feature = "transport-ws")]
-                if let Some(budget) = &close_budget {
+                let ws_budget = close_budget.as_ref().map(|budget| {
                     budget.begin();
-                }
+                    budget.timeout()
+                });
+                #[cfg(not(feature = "transport-ws"))]
+                let ws_budget: Option<std::time::Duration> = None;
                 keep_upload_reads.cancel();
-            }
+                grpc_budget.or(ws_budget)
+            } else {
+                None
+            };
             if let Some(p) = policy {
-                p.record_eof(SocksRelayDirection::Downlink);
+                p.record_eof_with_transport_budget(
+                    SocksRelayDirection::Downlink,
+                    transport_budget,
+                );
             }
             observer.observe(AsyncSocksSessionEvent::DownlinkEofObserved, at);
             client_writer.shutdown().await.map_err(|error| {

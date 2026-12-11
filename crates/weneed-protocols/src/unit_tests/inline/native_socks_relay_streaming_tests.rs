@@ -928,4 +928,156 @@ mod ws_budget_tests {
         )
         .await;
     }
+
+    struct TerminalCloseBudgetWriter {
+        budget: crate::ws_transport::WsCloseBudget,
+    }
+
+    impl NativeSocksWrite for TerminalCloseBudgetWriter {
+        fn session_id(&self) -> Option<&str> {
+            None
+        }
+        async fn write<'a>(&'a mut self, _: &'a [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+        fn exact_ack_observation(&self) -> ExactAckObservation {
+            ExactAckObservation::NotApplicable
+        }
+        fn close_session(
+            &mut self,
+        ) -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+        fn abort_session(&self) {}
+    }
+
+    impl NativeStreamingWrite for TerminalCloseBudgetWriter {
+        type EndObservation = UploadEndObservation;
+        fn whole_connection_close(&self) -> bool {
+            true
+        }
+        fn response_end_stops_upload(&self) -> bool {
+            true
+        }
+        fn whole_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
+            Some(self.budget.clone())
+        }
+        fn finish_upload(
+            &mut self,
+        ) -> impl std::future::Future<Output = io::Result<UploadEndObservation>> + Send + '_ {
+            std::future::poll_fn(|_| panic!("blocked upload must not finish"))
+        }
+    }
+
+    impl CaptureNativeWrite<TerminalCloseBudgetWriter> for TestReport {
+        fn capture_write(&mut self, _: &TerminalCloseBudgetWriter, _: Instant) -> Option<Instant> {
+            None
+        }
+    }
+
+    impl StreamingRelayReport<TerminalCloseBudgetWriter> for TestReport {
+        fn upload_eof(&mut self, at: Instant, _: Instant) {
+            self.upload_eof = Some(at);
+        }
+        fn upload_finished(&mut self, observation: UploadEndObservation, _: Instant) {
+            self.upload_end = Some(observation);
+        }
+        fn streaming_closed() -> Self::End {
+            TestEnd::StreamingClosed
+        }
+    }
+
+    struct ImmediateEofReader;
+
+    impl NativeSocksRead for ImmediateEofReader {
+        async fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    async fn run_terminal_close_vs_policy_case(
+        close_timeout: Duration,
+        uplink_only: Duration,
+    ) -> (Result<TestEnd, SocksSessionError>, TestReport) {
+        let (io, _peer) = tokio::io::duplex(16);
+        let owner = crate::ws_transport::WsStream::from_upgraded(
+            io,
+            crate::ws_transport::WsRole::Client,
+            crate::ws_transport::WsOptions {
+                host: "close-vs-policy.test".into(),
+                close_timeout,
+                ..crate::ws_transport::WsOptions::default()
+            },
+            Vec::new(),
+            Vec::new(),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let (_facade, maintenance) = crate::ws_transport::shared_with_maintenance(owner);
+        let mut writer = TerminalCloseBudgetWriter {
+            budget: maintenance.close_budget(),
+        };
+        let mut reader = ImmediateEofReader;
+        let (_source, mut frontend_read) = tokio::io::duplex(16);
+        let mut frontend_write = tokio::io::sink();
+        let cancellation = CancellationToken::new();
+        let policy = Arc::new(crate::native_socks_relay::AsyncPolicyMonitor::new(
+            None,
+            Some(crate::connection_policy::EffectiveStreamTimeouts {
+                conn_idle: None,
+                uplink_only: Some(uplink_only),
+                downlink_only: None,
+                udp_idle: None,
+                buffer_bytes: crate::native_socks_relay::ASYNC_SOCKS_RELAY_BUFFER_BYTES,
+                live_counters: None,
+            }),
+        ));
+        let mut report = TestReport::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_streaming_directions_with_policy_dyn(
+                &mut frontend_read,
+                &mut frontend_write,
+                &mut reader,
+                &mut writer,
+                BODY,
+                SocksRelayContext {
+                    admitted_at: Instant::now(),
+                    cancellation: &cancellation,
+                    observer: &(),
+                    policy: Some(&policy),
+                },
+                &mut report,
+            ),
+        )
+        .await
+        .expect("bounded close or policy timeout must settle promptly");
+        (result, report)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(
+        clippy::large_futures,
+        reason = "Keep the streaming relay future inline to exercise equal-budget precedence"
+    )]
+    async fn equal_transport_close_budget_takes_precedence_over_policy_uplink_only() {
+        for _ in 0..4 {
+            let (result, report) = run_terminal_close_vs_policy_case(
+                Duration::from_millis(35),
+                Duration::from_millis(35),
+            )
+            .await;
+            assert_eq!(result, Err(streaming_close_timeout()));
+            assert!(!report.cancellation_observed);
+            assert!(report.downlink_eof.is_some());
+        }
+        let (result, report) = run_terminal_close_vs_policy_case(
+            Duration::from_millis(200),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(result, Ok(TestEnd::Cancelled));
+        assert!(report.cancellation_observed);
+        assert!(report.downlink_eof.is_some());
+    }
 }

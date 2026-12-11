@@ -40,19 +40,11 @@ fn key_pair(seed: u8) -> (String, String, [u8; 32]) {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind v4 tcp")
-        .local_addr()
-        .expect("tcp local_addr")
-        .port()
+    crate::test_ports::free_v4_tcp_port()
 }
 
 fn free_v4_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind v4 udp")
-        .local_addr()
-        .expect("udp local_addr")
-        .port()
+    crate::test_ports::free_v4_udp_port()
 }
 
 fn test_policy() -> CoreHostPolicy {
@@ -1989,14 +1981,7 @@ fn wg_api_live_peer_crud_cas_revocation_and_redaction() {
 }
 
 fn free_v4_tcp_udp_port() -> u16 {
-    for _ in 0..1024 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind tcp");
-        let port = tcp.local_addr().expect("tcp addr").port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("failed to allocate dual TCP+UDP port");
+    crate::test_ports::free_v4_tcp_udp_port()
 }
 
 fn udp_direct_echo_with_retry(udp_in_port: u16, payload: &[u8]) {

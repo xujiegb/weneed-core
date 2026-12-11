@@ -28,6 +28,11 @@ impl WsCloseBudget {
         }
     }
 
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     #[allow(
         clippy::must_use_candidate,
         reason = "Starting the shared close budget is a side-effecting state transition whose deadline return value callers may ignore"

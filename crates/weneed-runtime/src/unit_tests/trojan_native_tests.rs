@@ -88,11 +88,7 @@ fn json_str(s: &str) -> String {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    crate::test_ports::free_v4_tcp_port()
 }
 
 #[cfg(any(
@@ -141,21 +137,7 @@ fn free_v4_udp_pair() -> (u16, u16, Vec<std::net::UdpSocket>) {
 
 #[cfg(all(feature = "transport-xhttp", feature = "transport-xhttp-h3"))]
 fn free_v4_tcp_udp_port() -> u16 {
-    for _ in 0..1024 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    for _ in 0..1024 {
-        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("failed to allocate TCP+UDP port");
+    crate::test_ports::free_v4_tcp_udp_port()
 }
 
 fn encode_pem(label: &str, der: &[u8]) -> String {

@@ -196,6 +196,30 @@ pub(super) fn relay_tcp(
         policy,
     });
 
+    let effective_poll_interval = if abort.policy.is_some() {
+        poll_interval.min(Duration::from_millis(50))
+    } else {
+        poll_interval
+    };
+    // Configure SO_RCVTIMEO / SO_SNDTIMEO on both sockets before spawning the
+    // bidirectional relay threads. On Darwin/XNU, calling setsockopt on a
+    // socket after the opposite thread half-closes it and the peer closes can
+    // fail with EINVAL even while unread response bytes remain buffered.
+    if let Some(early) = prepare_relay_poll_intervals(
+        &client,
+        &client_writer,
+        &target_reader,
+        &target_writer,
+        effective_poll_interval,
+        !initial_payload.is_empty(),
+        cancellation,
+        &abort,
+    ) {
+        abort.abort();
+        completion.first_relay_io = abort.first_io.get().copied();
+        return early;
+    }
+
     let uplink_abort = Arc::clone(&abort);
     let downlink_abort = Arc::clone(&abort);
     let SocksRelayProgress {
@@ -213,7 +237,6 @@ pub(super) fn relay_tcp(
                 write_initial_payload(
                     &mut target_writer,
                     &initial_payload,
-                    poll_interval,
                     cancellation,
                     &uplink_abort,
                     pipeline_committed,
@@ -484,6 +507,106 @@ pub(super) fn relay_eof(
 }
 
 #[allow(
+    clippy::too_many_arguments,
+    reason = "Upfront timeout setup keeps explicit client/target halves, interval, initial-payload flag, cancellation, and abort owner"
+)]
+fn prepare_relay_poll_intervals(
+    client_reader: &RelayClientIo,
+    client_writer: &RelayClientIo,
+    target_reader: &EstablishedTcpReadHalf,
+    target_writer: &EstablishedTcpWriteHalf,
+    poll_interval: Duration,
+    has_initial_payload: bool,
+    cancellation: &CancellationToken,
+    abort: &RelayAbort,
+) -> Option<Result<SocksSessionTermination, SocksSessionError>> {
+    let steps = [
+        (
+            client_reader.read_poll(poll_interval),
+            SocksRelayIoStage::ReadTimeout,
+            SocksRelayDirection::Uplink,
+            "set_read_timeout",
+            false,
+        ),
+        (
+            target_writer.set_poll_interval(poll_interval),
+            if has_initial_payload {
+                SocksRelayIoStage::InitialTimeout
+            } else {
+                SocksRelayIoStage::WriteTimeout
+            },
+            SocksRelayDirection::Uplink,
+            if has_initial_payload {
+                "initial_set_write_timeout"
+            } else {
+                "set_write_timeout"
+            },
+            has_initial_payload,
+        ),
+        (
+            target_reader.set_poll_interval(poll_interval),
+            SocksRelayIoStage::ReadTimeout,
+            SocksRelayDirection::Downlink,
+            "set_read_timeout",
+            false,
+        ),
+        (
+            client_writer.write_poll(poll_interval),
+            SocksRelayIoStage::WriteTimeout,
+            SocksRelayDirection::Downlink,
+            "set_write_timeout",
+            false,
+        ),
+    ];
+    for (result, stage, direction, sync_stage, initial_payload_error) in steps {
+        let Err(error) = result else {
+            continue;
+        };
+        abort.record_io(
+            stage,
+            direction,
+            SocksRelayOperation::SetTimeout,
+            &error,
+            cancellation,
+        );
+        #[cfg(feature = "experimental-h1-async-client")]
+        abort.observe_sync_io(
+            H1SyncRelayPosition {
+                stage: sync_stage,
+                direction: Some(direction),
+                offered: None,
+                committed: initial_payload_error.then_some(0),
+            },
+            &error,
+            cancellation,
+        );
+        #[cfg(not(feature = "experimental-h1-async-client"))]
+        let _ = sync_stage;
+        if let Some(outcome) = relay_direction_control(direction, cancellation, abort) {
+            return Some(match outcome {
+                RelayDirectionOutcome::Cancelled | RelayDirectionOutcome::CancelledIo { .. } => {
+                    Ok(SocksSessionTermination::Cancelled)
+                }
+                _ => Err(SocksSessionError::RelayAborted),
+            });
+        }
+        return Some(Err(if initial_payload_error {
+            SocksSessionError::InitialPayloadTimeoutControl {
+                committed: 0,
+                kind: error.kind(),
+            }
+        } else {
+            SocksSessionError::RelayIo {
+                direction,
+                operation: SocksRelayOperation::SetTimeout,
+                kind: error.kind(),
+            }
+        }));
+    }
+    None
+}
+
+#[allow(
     clippy::too_many_lines,
     reason = "Keep packet EOF admission checks and actual scoped I/O completion in one direction owner"
 )]
@@ -501,62 +624,6 @@ pub(super) fn relay_direction(
     } else {
         poll_interval
     };
-    if let Err(error) = reader.set_poll_interval(poll_interval) {
-        abort.record_io(
-            SocksRelayIoStage::ReadTimeout,
-            direction,
-            SocksRelayOperation::SetTimeout,
-            &error,
-            cancellation,
-        );
-        #[cfg(feature = "experimental-h1-async-client")]
-        abort.observe_sync_io(
-            H1SyncRelayPosition {
-                stage: "set_read_timeout",
-                direction: Some(direction),
-                offered: None,
-                committed: None,
-            },
-            &error,
-            cancellation,
-        );
-        if let Some(outcome) = relay_direction_control(direction, cancellation, abort) {
-            return outcome;
-        }
-        return RelayDirectionOutcome::Failed(SocksSessionError::RelayIo {
-            direction,
-            operation: SocksRelayOperation::SetTimeout,
-            kind: error.kind(),
-        });
-    }
-    if let Err(error) = writer.set_poll_interval(poll_interval) {
-        abort.record_io(
-            SocksRelayIoStage::WriteTimeout,
-            direction,
-            SocksRelayOperation::SetTimeout,
-            &error,
-            cancellation,
-        );
-        #[cfg(feature = "experimental-h1-async-client")]
-        abort.observe_sync_io(
-            H1SyncRelayPosition {
-                stage: "set_write_timeout",
-                direction: Some(direction),
-                offered: None,
-                committed: None,
-            },
-            &error,
-            cancellation,
-        );
-        if let Some(outcome) = relay_direction_control(direction, cancellation, abort) {
-            return outcome;
-        }
-        return RelayDirectionOutcome::Failed(SocksSessionError::RelayIo {
-            direction,
-            operation: SocksRelayOperation::SetTimeout,
-            kind: error.kind(),
-        });
-    }
 
     let buffer_bytes = abort
         .policy
@@ -809,13 +876,6 @@ impl RelayReader {
     pub(super) fn nonblocking_client(&self) -> bool {
         cfg!(windows) && matches!(self, Self::Client(_))
     }
-
-    pub(super) fn set_poll_interval(&self, interval: Duration) -> io::Result<()> {
-        match self {
-            Self::Client(stream) => stream.read_poll(interval),
-            Self::Target(reader) => reader.set_poll_interval(interval),
-        }
-    }
 }
 
 impl Read for RelayReader {
@@ -841,13 +901,6 @@ impl RelayWriter {
         match self {
             Self::Client(_) => false,
             Self::Target(writer) => writer.closes_whole_session(),
-        }
-    }
-
-    pub(super) fn set_poll_interval(&self, interval: Duration) -> io::Result<()> {
-        match self {
-            Self::Client(stream) => stream.write_poll(interval),
-            Self::Target(writer) => writer.set_poll_interval(interval),
         }
     }
 

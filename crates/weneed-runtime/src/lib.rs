@@ -1186,3 +1186,79 @@ mod cert_manager_runtime_tests;
 #[cfg(all(test, any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
 #[path = "unit_tests/doq_core_tests.rs"]
 mod doq_core_tests;
+
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "shared test port allocator across feature-gated test modules"
+)]
+pub(crate) mod test_ports {
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    // Range 18000..32000 sits below OS ephemeral port ranges on Linux (32768+),
+    // Windows/macOS/FreeBSD (49152+), preventing concurrent `bind(0)` calls from
+    // colliding with reserved test listener ports before `Core::start()`.
+    const BASE: u16 = 18_000;
+    const SPAN: u16 = 14_000;
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+
+    fn next_candidate() -> u16 {
+        let offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % SPAN;
+        BASE + offset
+    }
+
+    pub(crate) fn free_v4_tcp_port() -> u16 {
+        for _ in 0..SPAN {
+            let port = next_candidate();
+            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return port;
+            }
+        }
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    pub(crate) fn free_v6_tcp_port() -> u16 {
+        for _ in 0..SPAN {
+            let port = next_candidate();
+            if TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok() {
+                return port;
+            }
+        }
+        TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    pub(crate) fn free_v4_udp_port() -> u16 {
+        for _ in 0..SPAN {
+            let port = next_candidate();
+            if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return port;
+            }
+        }
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    pub(crate) fn free_v4_tcp_udp_port() -> u16 {
+        for _ in 0..SPAN {
+            let port = next_candidate();
+            if let Ok(_tcp) = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                && UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            {
+                return port;
+            }
+        }
+        panic!("failed to allocate a port available on both TCP and UDP");
+    }
+}
