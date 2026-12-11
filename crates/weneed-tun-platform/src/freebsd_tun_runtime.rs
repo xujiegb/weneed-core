@@ -1069,6 +1069,9 @@ mod tests {
                             "autoDetectInterface": false
                         },
                         "platform": {
+                            "freebsd": {
+                                "escapeRoutingTable": 0
+                            },
                             "httpProxy": {
                                 "enabled": true,
                                 "address": "127.0.0.1",
@@ -1090,6 +1093,11 @@ mod tests {
                         "route": {
                             "autoRoute": true,
                             "autoDetectInterface": false
+                        },
+                        "platform": {
+                            "freebsd": {
+                                "escapeRoutingTable": 0
+                            }
                         }
                     }
                 }

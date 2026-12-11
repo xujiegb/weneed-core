@@ -837,6 +837,23 @@ fn encrypted_async_rejects_wrong_key_client_and_survives() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+fn shutdown_write_ignoring_peer_close(socket: &TcpStream) {
+    // On macOS/BSD, shutdown(SHUT_WR) returns ENOTCONN (or ECONNRESET /
+    // EPIPE) if the server already rejected the invalid/replayed first flight
+    // and closed or reset the socket before this syscall executes.
+    match socket.shutdown(Shutdown::Write) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotConnected
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            ) => {}
+        Err(error) => panic!("unexpected shutdown error on rejected socket: {error}"),
+    }
+}
+
 #[test]
 fn encrypted_async_byte_replayed_first_flight_rejected() {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -874,7 +891,7 @@ fn encrypted_async_byte_replayed_first_flight_rejected() {
         let mut replay_socket = TcpStream::connect(server).unwrap();
         bounded(&replay_socket);
         replay_socket.write_all(&replay_bytes).unwrap();
-        replay_socket.shutdown(Shutdown::Write).unwrap();
+        shutdown_write_ignoring_peer_close(&replay_socket);
         let mut refused = Vec::new();
         // The server rejects without writing; the unread replayed tail makes
         // the kernel finish the connection with RST instead of a clean FIN,
@@ -989,7 +1006,7 @@ fn encrypted_async_truncated_and_empty_handshake_inputs() {
         truncated
             .write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE])
             .unwrap();
-        truncated.shutdown(Shutdown::Write).unwrap();
+        shutdown_write_ignoring_peer_close(&truncated);
         let mut sink = Vec::new();
         truncated.read_to_end(&mut sink).unwrap();
         assert!(sink.is_empty(), "a truncated handshake earns no response");

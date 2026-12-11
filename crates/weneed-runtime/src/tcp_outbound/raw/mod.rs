@@ -299,10 +299,8 @@ mod platforms;
 
 #[cfg(target_os = "linux")]
 pub(crate) use platforms::{
-    LinuxExcludedIfnameScopeGuard, LinuxNetnsHandle, LinuxNetnsMap, LinuxNetnsMapError,
-    LinuxNetnsMapScopeGuard, current_linux_external_excluded_ifname, current_linux_netns_map,
-    enter_linux_external_excluded_ifname_scope, enter_linux_netns_map_scope,
-    resolve_linux_netns_for_config,
+    LinuxNetnsHandle, LinuxNetnsMap, current_linux_external_excluded_ifname,
+    current_linux_netns_map, enter_linux_netns_map_scope, resolve_linux_netns_for_config,
 };
 
 #[cfg(test)]

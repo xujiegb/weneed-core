@@ -239,7 +239,7 @@ impl std::fmt::Display for DialFailure {
 pub(crate) enum PreparedDetour {
     Direct {
         meta: DetourMeta,
-        platform: PlatformNetwork,
+        platform: Box<PlatformNetwork>,
         sources: DirectDialSources,
         send_through: Option<IpAddr>,
         egress_filter: Option<Arc<EgressFilter>>,

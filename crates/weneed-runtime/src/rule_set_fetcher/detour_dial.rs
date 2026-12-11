@@ -381,7 +381,7 @@ async fn dial_host_target(
     let is_explicit_detour = detour.is_some();
     let default_detour = PreparedDetour::Direct {
         meta: DetourMeta::new("direct", "direct", target_family),
-        platform: req.platform.clone(),
+        platform: Box::new(req.platform.clone()),
         sources: DirectDialSources::default(),
         send_through: None,
         egress_filter: None,

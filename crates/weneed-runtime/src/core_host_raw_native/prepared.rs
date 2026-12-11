@@ -519,7 +519,7 @@ impl PreparedNativeRawCore {
         };
         let effective_client = client.or(synthesized_client.as_ref());
         #[cfg(target_os = "linux")]
-        let _netns_scope = raw_outbound::enter_linux_netns_map_scope(netns_map.map());
+        let netns_scope = raw_outbound::enter_linux_netns_map_scope(netns_map.map());
         let bundle = raw_outbound::prepare(
             &config,
             resolver,
@@ -530,7 +530,7 @@ impl PreparedNativeRawCore {
             resolution_backend,
         )?;
         #[cfg(target_os = "linux")]
-        drop(_netns_scope);
+        drop(netns_scope);
         Self::finish_with_bundle(
             config,
             targets,

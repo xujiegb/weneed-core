@@ -393,7 +393,7 @@ impl crate::dial_detour::DetourBackend for RuleSetDetourBackend {
                 } => {
                     self.connect_direct_detour(
                         DirectDetourConnect {
-                            platform,
+                            platform: *platform,
                             sources,
                             send_through,
                             egress_filter,

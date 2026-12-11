@@ -724,12 +724,14 @@ pub fn adapter_snapshot() -> io::Result<Vec<AdapterIdentity>> {
                     start,
                     end,
                 )
-                || !row.is_aligned()
             {
                 return Err(io::Error::other("malformed adapter linked list"));
             }
-            // SAFETY: `row` is non-null, aligned, and lies wholly within `[start, end)` of `storage`.
-            let adapter = unsafe { &*row };
+            // SAFETY: `row` is non-null and lies wholly within `[start, end)` of `storage`.
+            // On 32-bit Windows (WOW64 / i686), `GetAdaptersAddresses` may place subsequent
+            // `IP_ADAPTER_ADDRESSES_LH` nodes at 4-byte-aligned offsets despite 8-byte alignment
+            // requirements, so read by value via `read_unaligned`.
+            let adapter = unsafe { std::ptr::read_unaligned(row) };
             let name = bounded_wide(adapter.FriendlyName, start, end)?;
             let mut guid = GUID::from_u128(0);
             // SAFETY: `adapter.Luid` is live and `guid` is writable.

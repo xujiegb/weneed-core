@@ -752,7 +752,7 @@ fn prepare_freedom_detour(
     };
     Ok(PreparedDetour::Direct {
         meta: DetourMeta::new(outbound.tag(), "direct", TargetHostFamily::Unknown),
-        platform: leaf_platform,
+        platform: Box::new(leaf_platform),
         sources: freedom.dial_sources(),
         send_through: outbound.send_through().and_then(|st| match st.address() {
             weneed_config_adapter::SendThroughAddressPlan::Ip(ip) => Some(*ip),

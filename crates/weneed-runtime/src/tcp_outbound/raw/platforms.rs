@@ -10,10 +10,11 @@ use crate::PlatformNetwork;
 use super::{ActiveTunSubnets, CoreNativeRawSocksPrepareError};
 
 #[cfg(target_os = "linux")]
+use weneed_platform_net::netns_runtime::LinuxNetnsMapError;
+#[cfg(target_os = "linux")]
 pub(crate) use weneed_platform_net::netns_runtime::{
-    LinuxExcludedIfnameScopeGuard, LinuxNetnsHandle, LinuxNetnsMap, LinuxNetnsMapError,
-    LinuxNetnsMapScopeGuard, current_linux_external_excluded_ifname, current_linux_netns_map,
-    enter_linux_external_excluded_ifname_scope, enter_linux_netns_map_scope,
+    LinuxNetnsHandle, LinuxNetnsMap, current_linux_external_excluded_ifname,
+    current_linux_netns_map, enter_linux_netns_map_scope,
 };
 
 #[cfg(target_os = "linux")]
