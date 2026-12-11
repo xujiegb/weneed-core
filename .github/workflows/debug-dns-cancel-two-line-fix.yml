@@ -1,0 +1,165 @@
+name: Debug DNS cancellation two-line fix
+
+on:
+  push:
+    branches: [debug/dns-cancel-two-line-fix]
+    paths: [.github/workflows/debug-dns-cancel-two-line-fix.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  RUST_BACKTRACE: full
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  DNS_FEATURES: tun-tcp,transport-quic,transport-xhttp-h3
+
+jobs:
+  freebsd:
+    name: FreeBSD 15.1 AMD64 / original vs two-line fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          arch: x86_64
+          release: '15.1'
+          usesh: true
+          sync: scp
+          mem: 12288
+          cpu: 3
+          envs: RUST_VERSION RUST_BACKTRACE CARGO_TERM_COLOR CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG DNS_FEATURES
+          prepare: pkg install -y curl cmake ninja pkgconf python3 git perl5
+          run: |
+            set -eu
+            uname -a
+            git rev-parse HEAD
+            test "$(git rev-parse HEAD^)" = 3a379899e2e067c9ec6ba857b6466ef4b70fb39134f8958bd1b11b91129a9354
+            fetch -qo /tmp/rustup.sh https://sh.rustup.rs
+            sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION"
+            . "$HOME/.cargo/env"
+            if ! pkg install -y rust-bindgen-cli; then
+              pkg install -y llvm
+              cargo install --locked --version 0.73.2 bindgen-cli
+            fi
+            if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2[[:space:]]'; then
+              ifconfig lo0 inet 127.0.0.2/32 alias
+            fi
+            rustc -vV
+            ifconfig lo0
+            cat > /tmp/dns-ab.py <<'PY'
+            import os
+            import re
+            import subprocess
+            import sys
+
+            phase = sys.argv[1]
+            cargo = ["cargo", "test", "--locked", "-p", "weneed-dns",
+                     "--lib", "--features", os.environ["DNS_FEATURES"]]
+            names = [
+                "cancellation_interrupts_silent_tcp_fallback_without_cache_publication",
+                "cancelling_after_one_family_answer_drops_unpublished_cache_action",
+                "concurrent_cancel_callers_publish_one_sticky_wake",
+            ]
+            expected = "assertion failed: report.cancelled() >= 1"
+            subprocess.run(cargo + ["--no-run"], check=True)
+            listing = subprocess.check_output(cargo + ["--", "--list"], text=True)
+            for name in names:
+                assert "config_driven_dns::tests::" + name + ": test" in listing, name
+            count = {"pass": 0, "cancel_counter_failure": 0, "other_failure": 0}
+
+            def run(args, label, expected_tests, timeout):
+                try:
+                    result = subprocess.run(cargo + args, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, text=True,
+                                            errors="replace", timeout=timeout)
+                except subprocess.TimeoutExpired as error:
+                    print(f"{phase}: {label}: TIMEOUT", flush=True)
+                    print(error.stdout, flush=True)
+                    count["other_failure"] += 1
+                    return "other_failure"
+                output = result.stdout
+                summaries = re.findall(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", output)
+                if result.returncode == 0 and len(summaries) == 1 and summaries[0] == ("ok", str(expected_tests), "0", "0"):
+                    status = "pass"
+                elif result.returncode != 0 and len(summaries) == 1 and summaries[0][0] == "FAILED" and int(summaries[0][2]) > 0 and output.count(expected) == int(summaries[0][2]) and int(summaries[0][1]) + int(summaries[0][2]) == expected_tests:
+                    status = "cancel_counter_failure"
+                else:
+                    status = "other_failure"
+                count[status] += 1
+                if status != "pass":
+                    print(f"=== {phase}: {label}: {status} ===", flush=True)
+                    print(output, flush=True)
+                return status
+
+            for name in names:
+                tally = dict.fromkeys(count, 0)
+                for i in range(1, 201):
+                    status = run(["config_driven_dns::tests::" + name, "--", "--exact", "--nocapture"],
+                                 f"{name} #{i}", 1, 90)
+                    tally[status] += 1
+                    if i % 25 == 0:
+                        print(f"{phase}: {name} {i}/200: {tally}", flush=True)
+                print(f"RESULT {phase}: {name}: {tally}", flush=True)
+
+            for threads in (1, 3):
+                for i in range(1, 6):
+                    status = run(["--", f"--test-threads={threads}"],
+                                 f"full DNS #{i} threads={threads}", 155, 180)
+                    print(f"{phase}: full DNS #{i} threads={threads}: {status}", flush=True)
+            print(f"SUMMARY {phase}: {count}", flush=True)
+            if phase == "baseline":
+                sys.exit(int(count["other_failure"] != 0))
+            sys.exit(int(count["other_failure"] != 0 or count["cancel_counter_failure"] != 0))
+            PY
+
+            baseline_rc=0
+            python3 -u /tmp/dns-ab.py baseline || baseline_rc=$?
+
+            # Apply exactly the two proposed additions in the guest worktree.
+            python3 - <<'PY'
+            from pathlib import Path
+            root = Path("crates/weneed-dns/src/config_driven_dns")
+            edits = [
+                ("types_and_handles.rs",
+                 b"            Err(std_mpsc::RecvTimeoutError::Disconnected) => {\n                return Err(if shared.is_cancelled() {",
+                 b"            Err(std_mpsc::RecvTimeoutError::Disconnected) => {\n                let _publication = lock_recover(&shared.publication);\n                return Err(if shared.is_cancelled() {"),
+                ("resolver_api.rs",
+                 b"                join.join()\n                    .map_err(|_| ConfiguredNetworkOwnerFailure::OwnerPanicked)",
+                 b"                join.join()\n                    .map(|_| self.control.shared.counters.snapshot())\n                    .map_err(|_| ConfiguredNetworkOwnerFailure::OwnerPanicked)"),
+            ]
+            for file, old, new in edits:
+                path = root / file
+                data = path.read_bytes()
+                if b"\r\n" in data:
+                    old, new = old.replace(b"\n", b"\r\n"), new.replace(b"\n", b"\r\n")
+                assert data.count(old) == 1, file
+                path.write_bytes(data.replace(old, new, 1))
+            PY
+            git diff --check
+            git diff --stat
+            git diff
+            python3 - <<'PY'
+            import subprocess
+            expected = {
+                "crates/weneed-dns/src/config_driven_dns/types_and_handles.rs",
+                "crates/weneed-dns/src/config_driven_dns/resolver_api.rs",
+            }
+            rows = [line.split("\t") for line in subprocess.check_output(
+                ["git", "diff", "--numstat"], text=True).splitlines()]
+            assert len(rows) == 2 and {row[2] for row in rows} == expected, rows
+            assert all(row[:2] == ["1", "0"] for row in rows), rows
+            PY
+            candidate_rc=0
+            python3 -u /tmp/dns-ab.py candidate || candidate_rc=$?
+            echo "FINAL baseline_rc=$baseline_rc candidate_rc=$candidate_rc"
+            if [ "$baseline_rc" -ne 0 ] || [ "$candidate_rc" -ne 0 ]; then
+              exit 1
+            fi
