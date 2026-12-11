@@ -1,0 +1,104 @@
+name: Debug macOS REALITY ALPN ticket race
+
+on:
+  push:
+    branches: [debug/macos-reality-alpn-ticket]
+    paths: [.github/workflows/debug-macos-reality-alpn-ticket.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  TARGET: aarch64-apple-darwin
+
+jobs:
+  diagnose:
+    name: macOS ARM64 / baseline and isolated ticket fix
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+      - name: Build with the original production feature set
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^)" = ee531d143e0319974392bac21edf3d98c1df429c71fb8e858b5955bb32581064
+          test "$(uname -m)" = arm64
+          rustc -vV
+          for ip in 127.0.0.2 127.0.0.3 127.0.0.4; do
+            if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+              sudo ifconfig lo0 inet "$ip" netmask 255.255.255.255 alias
+            fi
+          done
+          cargo test --locked --workspace --lib --features weneed-runtime/production \
+            --target "$TARGET" --no-run --message-format=json > "$RUNNER_TEMP/alpn-cargo.json"
+      - name: Compare natural runs, delayed writes and injected BrokenPipe
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import collections
+          import json
+          import os
+          import pathlib
+          import subprocess
+
+          cargo_output = pathlib.Path(os.environ["RUNNER_TEMP"]) / "alpn-cargo.json"
+          messages = [json.loads(line) for line in cargo_output.read_text().splitlines()]
+          matches = [
+              m["executable"] for m in messages
+              if m["reason"] == "compiler-artifact" and m.get("executable")
+              and m["target"]["name"] == "weneed_protocols" and m["target"]["kind"] == ["lib"]
+              and m["profile"]["test"]
+          ]
+          assert len(matches) == 1, matches
+          binary = matches[0]
+          test = "xhttp_vless_application::tests::reality_h1_rejects_selected_h2_before_any_http_request"
+          listing = subprocess.check_output([binary, "--list"], text=True)
+          assert f"{test}: test" in listing
+          counts = collections.Counter()
+
+          for mode, attempts in [("inject", 1), ("delay", 12), ("off", 16)]:
+              for attempt in range(1, attempts + 1):
+                  for fixed in (False, True):
+                      env = os.environ.copy()
+                      env["WENEED_DEBUG_TICKET_MODE"] = mode
+                      env.pop("WENEED_DEBUG_TICKET_FIX", None)
+                      if fixed:
+                          env["WENEED_DEBUG_TICKET_FIX"] = "1"
+                      label = "ticket-fix" if fixed else "baseline"
+                      process = subprocess.run(
+                          [binary, "--exact", test, "--nocapture", "--test-threads=1"],
+                          env=env, capture_output=True, text=True, errors="replace", timeout=20,
+                      )
+                      output = process.stdout + process.stderr
+                      assert "running 1 test" in output, output
+                      assert "ALPN_DIAGNOSTIC" in output, output
+                      signature = "peer_closed=true" in output and "pending_tickets=true" in output
+                      counts[(mode, label, process.returncode, signature)] += 1
+                      print(f"=== {mode} {label} {attempt}/{attempts} rc={process.returncode} post_handshake_peer_close={signature} ===", flush=True)
+                      if process.returncode or signature or attempt == 1:
+                          print(output, flush=True)
+          for key, value in counts.items():
+              print(f"ALPN_SUMMARY {key} count={value}", flush=True)
+          assert counts[("inject", "baseline", 101, True)] == 1, counts
+          assert counts[("inject", "ticket-fix", 0, True)] == 1, counts
+          assert counts[("delay", "ticket-fix", 0, False)] + counts[("delay", "ticket-fix", 0, True)] == 12, counts
+          assert counts[("off", "ticket-fix", 0, False)] + counts[("off", "ticket-fix", 0, True)] == 16, counts
+          PY

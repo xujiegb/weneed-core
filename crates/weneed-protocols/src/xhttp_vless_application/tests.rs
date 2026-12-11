@@ -2373,7 +2373,9 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
                       session,
                       _connection_cancellation|
                       -> Result<(), crate::RealityXhttpH1ConnectionError> {
+                    eprintln!("ALPN_SERVER_CALLBACK start");
                     let result = connection_service.serve(session);
+                    eprintln!("ALPN_SERVER_CALLBACK result={result:?}");
                     alpn_outcomes
                         .send(matches!(
                             &result,
@@ -2424,8 +2426,8 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
             &CancellationToken::new(),
         )
     });
-    assert!(establish.await.unwrap().is_err());
-    assert!(router.take_ready_vless_application().unwrap().is_none());
+    let client_error = establish.await.unwrap().err();
+    let application_ready = router.take_ready_vless_application().unwrap().is_some();
 
     let shutdown_client = Arc::clone(&client);
     let client_report = tokio::task::spawn_blocking(move || shutdown_client.shutdown())
@@ -2433,19 +2435,24 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
         .unwrap();
     assert_eq!(client_report.live_connections(), 0);
     assert_eq!(client_report.live_requests(), 0);
-    let first_outcome = alpn_receiver
-        .recv_timeout(Duration::from_secs(3))
-        .expect("server must record ALPN mismatch before shutdown cancellation");
+    let first_outcome = alpn_receiver.recv_timeout(Duration::from_secs(3));
     cancellation.cancel();
     let server_report = server.join().unwrap();
+    observation_stop.store(true, Ordering::SeqCst);
+    eprintln!(
+        "ALPN_DIAGNOSTIC client_error={client_error:?} application_ready={application_ready} outcome={first_outcome:?} server_report={server_report:?}"
+    );
+    let observations = observation.join().unwrap();
+    assert!(client_error.is_some());
+    assert!(!application_ready);
+    let first_outcome = first_outcome.expect("server must record ALPN mismatch before shutdown cancellation");
     let mut outcomes = vec![first_outcome];
     outcomes.extend(alpn_receiver.try_iter());
     assert!(outcomes.iter().all(|outcome| *outcome));
     assert_eq!(router.session_count(), 0);
     assert_eq!(server_report.authenticated_completed(), 0);
     assert!(server_report.authenticated_failed() >= 1);
-    observation_stop.store(true, Ordering::SeqCst);
-    assert!(observation.join().unwrap() >= 1);
+    assert!(observations >= 1);
     let platform_report = platform.report();
     assert_eq!(
         platform_report.sockets_created(),

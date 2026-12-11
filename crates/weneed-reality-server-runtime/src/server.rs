@@ -727,6 +727,15 @@ fn collect_pending_tls(server: &mut ServerConnection) -> Result<Vec<u8>, Runtime
     Ok(wire)
 }
 
+fn is_peer_closed_write_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
 fn complete_authenticated_handshake(
     server: &mut ServerConnection,
     client: &mut TcpStream,
@@ -734,7 +743,44 @@ fn complete_authenticated_handshake(
 ) -> Result<(), RuntimeError> {
     let mut boundary = TlsRecordBoundary::default();
     loop {
-        write_pending_tls(server, client, phase)?;
+        let tls13_post_handshake = !server.is_handshaking()
+            && server.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+        let pending_tickets = tls13_post_handshake && server.wants_write();
+        let ticket_mode = std::env::var("WENEED_DEBUG_TICKET_MODE").ok();
+        let write_result = match (pending_tickets, ticket_mode.as_deref()) {
+            (true, Some("delay")) => {
+                std::thread::sleep(Duration::from_millis(250));
+                write_pending_tls(server, client, phase)
+            }
+            (true, Some("inject")) => Err(RuntimeError::io(
+                "writing authenticated TLS handshake",
+                io::Error::from(io::ErrorKind::BrokenPipe),
+            )),
+            _ => write_pending_tls(server, client, phase),
+        };
+        match write_result {
+            Ok(()) => {
+                if pending_tickets && ticket_mode.as_deref() != Some("off") && ticket_mode.is_some() {
+                    eprintln!("ALPN_TICKET_WRITE pending_tickets=true result=ok");
+                }
+            }
+            Err(error) => {
+                let peer_closed = matches!(
+                    &error, RuntimeError::Io { source, .. } if is_peer_closed_write_error(source)
+                );
+                let use_fix = std::env::var_os("WENEED_DEBUG_TICKET_FIX").is_some();
+                if ticket_mode.is_some() {
+                    eprintln!(
+                        "ALPN_TICKET_WRITE pending_tickets={pending_tickets} tls13_post_handshake={tls13_post_handshake} peer_closed={peer_closed} use_fix={use_fix} error={error}"
+                    );
+                }
+                if use_fix && tls13_post_handshake && peer_closed {
+                    debug_assert!(boundary.is_at_record_boundary());
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        }
         if !server.is_handshaking() {
             debug_assert!(boundary.is_at_record_boundary());
             return Ok(());
