@@ -86,6 +86,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $binary, LICENSE, THIRD_PARTY_LICENSES -Destination dist
           if ($env:TARGET -eq 'x86_64-pc-windows-msvc') {
+            cargo clippy --locked -p weneed-core-ffi --target $env:TARGET -- -D warnings
             cargo build --locked --release -p weneed-core-ffi --target $env:TARGET
             Copy-Item "target/$env:TARGET/release/weneed_core_ffi.dll" dist/
           }
@@ -469,12 +470,6 @@ jobs:
                   ifconfig lo0 inet "$ip/32" alias
                 fi
               done
-              rustup component add clippy
-              cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
-              cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
-              if [ "$FULL_TESTS" = true ]; then
-                cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
-              fi
             fi
 
             # Preserve the workspace's panic=unwind profile on every target.
@@ -482,6 +477,14 @@ jobs:
             if [ "$build_std" = true ]; then
               export RUSTC_BOOTSTRAP=1
               set -- -Z build-std=std,panic_unwind
+            fi
+            rustup component add clippy
+            cargo clippy "$@" --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+            if [ "$TARGET" = "$host" ]; then
+              cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
+              if [ "$FULL_TESTS" = true ]; then
+                cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
+              fi
             fi
             cargo build "$@" --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
             binary="target/$TARGET/release/weneed-core"

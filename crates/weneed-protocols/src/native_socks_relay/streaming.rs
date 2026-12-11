@@ -32,7 +32,7 @@ use super::bind_handshake::commit_reply;
     feature = "experimental-h2-async",
     feature = "experimental-vless-raw-async"
 ))]
-use super::directions::{UploadReadEnd, relay_error};
+use super::directions::{UploadReadEnd, classify_upstream_error, relay_error};
 #[cfg(any(
     test,
     feature = "experimental-h1-async-socks",
@@ -41,9 +41,10 @@ use super::directions::{UploadReadEnd, relay_error};
     all(feature = "tun-tcp", feature = "transport-xhttp")
 ))]
 use super::directions::{
-    UploadRelayControl, UploadStopPolicy, observe_cancellation_at,
-    relay_download_with_policy_dyn, relay_upload_with_policy_and_monitor,
+    DirectionRelayError, UploadRelayControl, UploadStopPolicy, relay_download_with_policy_dyn,
+    relay_upload_with_policy_and_monitor,
 };
+use super::directions::{is_typed_transport_cancellation, observe_cancellation_at};
 use super::policy_session::AsyncPolicyMonitor;
 #[cfg(any(
     feature = "experimental-h1-async-socks",
@@ -305,7 +306,13 @@ where
     let at = Instant::now();
     report.set_close_duration(at.saturating_duration_since(close_started));
     report.observe(AsyncSocksSessionEvent::CloseFinished, at, admitted_at);
-    report.set_close_error(closed.as_ref().err().map(io::Error::kind));
+    report.set_close_error(
+        closed
+            .as_ref()
+            .err()
+            .filter(|error| !is_typed_transport_cancellation(error))
+            .map(io::Error::kind),
+    );
     if let Some(submitted_at) = report.capture_write(writer, admitted_at) {
         observer.observe(
             AsyncSocksSessionEvent::FirstApplicationSubmitted,
@@ -316,6 +323,10 @@ where
     match (result, closed) {
         (Err(error), _) => Err(error),
         (Ok(termination), Ok(())) => Ok(termination),
+        (Ok(_), Err(error)) if is_typed_transport_cancellation(&error) => {
+            observe_cancellation_at(report, observer, admitted_at, at);
+            Ok(P::cancelled())
+        }
         (Ok(_), Err(error)) => Err(SocksSessionError::RelayIo {
             direction: SocksRelayDirection::Uplink,
             operation: SocksRelayOperation::HalfClose,
@@ -409,13 +420,16 @@ where
                 }
             }
             upload_end = Some(writer.finish_upload().await.map_err(|error| {
-                relay_error(
-                    SocksRelayDirection::Uplink,
-                    SocksRelayOperation::HalfClose,
+                classify_upstream_error(
                     &error,
+                    relay_error(
+                        SocksRelayDirection::Uplink,
+                        SocksRelayOperation::HalfClose,
+                        &error,
+                    ),
                 )
             })?);
-            Ok::<(), SocksSessionError>(())
+            Ok::<(), DirectionRelayError>(())
         };
         let download = async {
             relay_download_with_policy_dyn(
@@ -444,13 +458,13 @@ where
             }
             observer.observe(AsyncSocksSessionEvent::DownlinkEofObserved, at);
             client_writer.shutdown().await.map_err(|error| {
-                relay_error(
+                DirectionRelayError::Session(relay_error(
                     SocksRelayDirection::Downlink,
                     SocksRelayOperation::HalfClose,
                     &error,
-                )
+                ))
             })?;
-            Ok::<(), SocksSessionError>(())
+            Ok::<(), DirectionRelayError>(())
         };
         let policy_expired = async {
             if let Some(p) = policy {
@@ -491,10 +505,13 @@ where
                 cancelled_at = Some(Instant::now());
                 Ok(P::cancelled())
             }
-            result = &mut upload => if let Err(error) = result {
-                Err(error)
-            } else {
-                tokio::select! {
+            result = &mut upload => match result {
+                Err(DirectionRelayError::Cancelled(_)) => {
+                    cancelled_at = Some(Instant::now());
+                    Ok(P::cancelled())
+                }
+                Err(DirectionRelayError::Session(error)) => Err(error),
+                Ok(()) => tokio::select! {
                     biased;
                     () = cancellation.cancelled() => {
                         cancelled_at = Some(Instant::now());
@@ -505,13 +522,23 @@ where
                         cancelled_at = Some(Instant::now());
                         Ok(P::cancelled())
                     }
-                    result = &mut download => result.map(|()| P::streaming_closed()),
-                }
+                    result = &mut download => match result {
+                        Ok(()) => Ok(P::streaming_closed()),
+                        Err(DirectionRelayError::Cancelled(_)) => {
+                            cancelled_at = Some(Instant::now());
+                            Ok(P::cancelled())
+                        }
+                        Err(DirectionRelayError::Session(error)) => Err(error),
+                    },
+                },
             },
-            result = &mut download => if let Err(error) = result {
-                Err(error)
-            } else {
-                tokio::select! {
+            result = &mut download => match result {
+                Err(DirectionRelayError::Cancelled(_)) => {
+                    cancelled_at = Some(Instant::now());
+                    Ok(P::cancelled())
+                }
+                Err(DirectionRelayError::Session(error)) => Err(error),
+                Ok(()) => tokio::select! {
                     biased;
                     () = cancellation.cancelled() => {
                         cancelled_at = Some(Instant::now());
@@ -522,8 +549,15 @@ where
                         cancelled_at = Some(Instant::now());
                         Ok(P::cancelled())
                     }
-                    result = &mut upload => result.map(|()| P::streaming_closed()),
-                }
+                    result = &mut upload => match result {
+                        Ok(()) => Ok(P::streaming_closed()),
+                        Err(DirectionRelayError::Cancelled(_)) => {
+                            cancelled_at = Some(Instant::now());
+                            Ok(P::cancelled())
+                        }
+                        Err(DirectionRelayError::Session(error)) => Err(error),
+                    },
+                },
             },
         }
     };
@@ -621,13 +655,21 @@ where
                 cancelled_at = Some(Instant::now());
                 Ok(P::cancelled())
             }
-            result = &mut upload => {
-                result.map(|()| P::packet_closed(SocksRelayDirection::Uplink))
-            }
-            result = relay_download_with_policy_dyn(reader, client_writer, &mut counters.downlink, observer, None) => {
-                if let Err(error) = result {
-                    Err(error)
-                } else {
+            result = &mut upload => match result {
+                Ok(()) => Ok(P::packet_closed(SocksRelayDirection::Uplink)),
+                Err(DirectionRelayError::Cancelled(_)) => {
+                    cancelled_at = Some(Instant::now());
+                    Ok(P::cancelled())
+                }
+                Err(DirectionRelayError::Session(error)) => Err(error),
+            },
+            result = relay_download_with_policy_dyn(reader, client_writer, &mut counters.downlink, observer, None) => match result {
+                Err(DirectionRelayError::Cancelled(_)) => {
+                    cancelled_at = Some(Instant::now());
+                    Ok(P::cancelled())
+                }
+                Err(DirectionRelayError::Session(error)) => Err(error),
+                Ok(()) => {
                         let at = Instant::now();
                         downlink_eof_at = Some(at);
                         observer.observe(AsyncSocksSessionEvent::DownlinkEofObserved, at);
@@ -638,10 +680,17 @@ where
                                 cancelled_at = Some(Instant::now());
                                 Ok(P::cancelled())
                             }
-                            result = &mut upload => result.map(|()| P::packet_closed(SocksRelayDirection::Downlink)),
+                            result = &mut upload => match result {
+                                Ok(()) => Ok(P::packet_closed(SocksRelayDirection::Downlink)),
+                                Err(DirectionRelayError::Cancelled(_)) => {
+                                    cancelled_at = Some(Instant::now());
+                                    Ok(P::cancelled())
+                                }
+                                Err(DirectionRelayError::Session(error)) => Err(error),
+                            },
                         }
                 }
-            }
+            },
         }
     };
     if let Some(at) = cancelled_at {

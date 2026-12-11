@@ -33,6 +33,63 @@ pub(super) enum UploadReadEnd {
     Stopped,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum DirectionRelayError {
+    Cancelled(SocksSessionError),
+    Session(SocksSessionError),
+}
+
+impl DirectionRelayError {
+    pub(super) fn into_session_error(self) -> SocksSessionError {
+        match self {
+            Self::Cancelled(error) | Self::Session(error) => error,
+        }
+    }
+}
+
+/// Walks the error source chain for a typed transport cancellation marker.
+/// Plain text lookalikes or real I/O errors followed by cancellation return false.
+#[cfg(feature = "transport-ws")]
+pub(super) fn is_typed_transport_cancellation(error: &io::Error) -> bool {
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    for _ in 0..16 {
+        if source.is::<crate::ws_transport::WsCancelled>() {
+            return true;
+        }
+        let Some(next) = source
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| {
+                source
+                    .downcast_ref::<Arc<io::Error>>()
+                    .map(|inner| inner.as_ref() as &(dyn std::error::Error + 'static))
+            })
+            .or_else(|| source.source())
+        else {
+            return false;
+        };
+        source = next;
+    }
+    false
+}
+
+#[cfg(not(feature = "transport-ws"))]
+pub(super) const fn is_typed_transport_cancellation(_error: &io::Error) -> bool {
+    false
+}
+
+pub(super) fn classify_upstream_error(
+    error: &io::Error,
+    session_error: SocksSessionError,
+) -> DirectionRelayError {
+    if is_typed_transport_cancellation(error) {
+        DirectionRelayError::Cancelled(session_error)
+    } else {
+        DirectionRelayError::Session(session_error)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct UploadRelayControl<'a> {
     pub observer: &'a dyn AsyncSocksSessionObserver,
@@ -79,6 +136,7 @@ where
     )
     .await
     .map(|_| ())
+    .map_err(DirectionRelayError::into_session_error)
 }
 
 #[allow(
@@ -92,7 +150,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
     counters: &mut AsyncSocksDirectionCounters,
     pipeline_committed: &mut usize,
     control: UploadRelayControl<'_>,
-) -> Result<UploadReadEnd, SocksSessionError> {
+) -> Result<UploadReadEnd, DirectionRelayError> {
     let UploadRelayControl {
         observer,
         stop_reads,
@@ -136,16 +194,21 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
             }
             Err(error) => {
                 capture_write_failure(counters, &error);
-                return Err(SocksSessionError::InitialPayloadWrite {
-                    committed: *pipeline_committed,
-                    kind: error.kind(),
-                });
+                return Err(classify_upstream_error(
+                    &error,
+                    SocksSessionError::InitialPayloadWrite {
+                        committed: *pipeline_committed,
+                        kind: error.kind(),
+                    },
+                ));
             }
         };
         if count == 0 {
-            return Err(SocksSessionError::InitialPayloadWriteZero {
-                committed: *pipeline_committed,
-            });
+            return Err(DirectionRelayError::Session(
+                SocksSessionError::InitialPayloadWriteZero {
+                    committed: *pipeline_committed,
+                },
+            ));
         }
         first_exact_upload(writer, counters, observer);
         counters.writes += 1;
@@ -173,10 +236,13 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
                 () = tokio::time::sleep(wait) => {
                     writer.write(&[]).await.map_err(|error| {
                         capture_write_failure(counters, &error);
-                        relay_error(
-                            SocksRelayDirection::Uplink,
-                            SocksRelayOperation::Write,
+                        classify_upstream_error(
                             &error,
+                            relay_error(
+                                SocksRelayDirection::Uplink,
+                                SocksRelayOperation::Write,
+                                &error,
+                            ),
                         )
                     })?;
                     continue;
@@ -188,13 +254,14 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
                 () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
                 result = read_socket(client, &mut buffer, &mut counters.pending_reads, observer) => result,
             }
-        }.map_err(|error| {
-                relay_error(
-                    SocksRelayDirection::Uplink,
-                    SocksRelayOperation::Read,
-                    &error,
-                )
-            })?;
+        }
+        .map_err(|error| {
+            DirectionRelayError::Session(relay_error(
+                SocksRelayDirection::Uplink,
+                SocksRelayOperation::Read,
+                &error,
+            ))
+        })?;
         counters.reads += 1;
         if count == 0 {
             return Ok(UploadReadEnd::FrontendEof);
@@ -233,17 +300,22 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
                 }
                 Err(error) => {
                     capture_write_failure(counters, &error);
-                    return Err(relay_error(
-                        SocksRelayDirection::Uplink,
-                        SocksRelayOperation::Write,
+                    return Err(classify_upstream_error(
                         &error,
+                        relay_error(
+                            SocksRelayDirection::Uplink,
+                            SocksRelayOperation::Write,
+                            &error,
+                        ),
                     ));
                 }
             };
             if written == 0 {
-                return Err(SocksSessionError::RelayWriteZero {
-                    direction: SocksRelayDirection::Uplink,
-                });
+                return Err(DirectionRelayError::Session(
+                    SocksSessionError::RelayWriteZero {
+                        direction: SocksRelayDirection::Uplink,
+                    },
+                ));
             }
             first_exact_upload(writer, counters, observer);
             counters.writes += 1;
@@ -273,7 +345,9 @@ where
     I: AsyncWrite + Unpin + Send,
     O: AsyncSocksSessionObserver + ?Sized,
 {
-    relay_download_with_policy_dyn(reader, client, counters, observer.as_dyn_observer(), None).await
+    relay_download_with_policy_dyn(reader, client, counters, observer.as_dyn_observer(), None)
+        .await
+        .map_err(DirectionRelayError::into_session_error)
 }
 
 /// Relays download bytes from upstream to the client while applying an optional policy monitor.
@@ -300,6 +374,7 @@ where
         monitor,
     )
     .await
+    .map_err(DirectionRelayError::into_session_error)
 }
 
 pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
@@ -308,15 +383,18 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
     counters: &mut AsyncSocksDirectionCounters,
     observer: &dyn AsyncSocksSessionObserver,
     monitor: Option<&Arc<AsyncPolicyMonitor>>,
-) -> Result<(), SocksSessionError> {
+) -> Result<(), DirectionRelayError> {
     let buf_len = monitor.map_or(ASYNC_SOCKS_RELAY_BUFFER_BYTES, |m| m.relay_buffer_bytes());
     let mut buffer = vec![0_u8; buf_len];
     loop {
         let count = reader.read(&mut buffer).await.map_err(|error| {
-            relay_error(
-                SocksRelayDirection::Downlink,
-                SocksRelayOperation::Read,
+            classify_upstream_error(
                 &error,
+                relay_error(
+                    SocksRelayDirection::Downlink,
+                    SocksRelayOperation::Read,
+                    &error,
+                ),
             )
         })?;
         counters.reads += 1;
@@ -346,16 +424,18 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
             )
             .await
             .map_err(|error| {
-                relay_error(
+                DirectionRelayError::Session(relay_error(
                     SocksRelayDirection::Downlink,
                     SocksRelayOperation::Write,
                     &error,
-                )
+                ))
             })?;
             if written == 0 {
-                return Err(SocksSessionError::RelayWriteZero {
-                    direction: SocksRelayDirection::Downlink,
-                });
+                return Err(DirectionRelayError::Session(
+                    SocksSessionError::RelayWriteZero {
+                        direction: SocksRelayDirection::Downlink,
+                    },
+                ));
             }
             counters.writes += 1;
             counters.partial_writes += u64::from(written < count - committed);

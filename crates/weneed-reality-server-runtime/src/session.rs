@@ -644,13 +644,33 @@ fn relay_direction<R: Read>(
 
         let read = match reader.read(&mut buffer) {
             Ok(0) => {
-                writer
-                    .shutdown(Shutdown::Write)
-                    .map_err(|error| RuntimeError::io(direction.shutdown_operation(), error))?;
+                if cancellation.is_cancelled() {
+                    stop_relay(stopped, client_control, target_control);
+                    return Ok(DirectionTermination::Cancelled);
+                }
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(DirectionTermination::StoppedByPeer);
+                }
+                if let Err(error) = writer.shutdown(Shutdown::Write) {
+                    if cancellation.is_cancelled() {
+                        stop_relay(stopped, client_control, target_control);
+                        return Ok(DirectionTermination::Cancelled);
+                    }
+                    if stopped.load(Ordering::Acquire) {
+                        return Ok(DirectionTermination::StoppedByPeer);
+                    }
+                    if error.kind() != io::ErrorKind::NotConnected {
+                        return Err(RuntimeError::io(direction.shutdown_operation(), error));
+                    }
+                }
                 return Ok(DirectionTermination::EndOfStream);
             }
             Ok(read) => read,
             Err(error) if super::io::is_retryable_io(&error) => continue,
+            Err(_error) if cancellation.is_cancelled() => {
+                stop_relay(stopped, client_control, target_control);
+                return Ok(DirectionTermination::Cancelled);
+            }
             Err(_error) if stopped.load(Ordering::Acquire) => {
                 return Ok(DirectionTermination::StoppedByPeer);
             }

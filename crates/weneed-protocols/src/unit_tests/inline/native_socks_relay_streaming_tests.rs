@@ -745,4 +745,187 @@ mod ws_budget_tests {
             assert!(!report.cancellation_observed);
         }
     }
+
+    struct IdleWsWriter;
+
+    impl NativeSocksWrite for IdleWsWriter {
+        fn session_id(&self) -> Option<&str> {
+            None
+        }
+        fn write<'a>(
+            &'a mut self,
+            input: &'a [u8],
+        ) -> impl std::future::Future<Output = io::Result<usize>> + Send + 'a {
+            std::future::ready(Ok(input.len()))
+        }
+        fn exact_ack_observation(&self) -> ExactAckObservation {
+            ExactAckObservation::NotApplicable
+        }
+        fn close_session(
+            &mut self,
+        ) -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+        fn abort_session(&self) {}
+    }
+
+    impl NativeStreamingWrite for IdleWsWriter {
+        type EndObservation = UploadEndObservation;
+        fn whole_connection_close(&self) -> bool {
+            true
+        }
+        fn finish_upload(
+            &mut self,
+        ) -> impl std::future::Future<Output = io::Result<UploadEndObservation>> + Send + '_ {
+            std::future::ready(Ok(UploadEndObservation::MarkerAccepted {
+                at: Instant::now(),
+            }))
+        }
+    }
+
+    impl CaptureNativeWrite<IdleWsWriter> for TestReport {
+        fn capture_write(&mut self, _: &IdleWsWriter, _: Instant) -> Option<Instant> {
+            None
+        }
+    }
+
+    impl StreamingRelayReport<IdleWsWriter> for TestReport {
+        fn upload_eof(&mut self, at: Instant, _: Instant) {
+            self.upload_eof = Some(at);
+        }
+        fn upload_finished(&mut self, observation: UploadEndObservation, _: Instant) {
+            self.upload_end = Some(observation);
+        }
+        fn streaming_closed() -> Self::End {
+            TestEnd::StreamingClosed
+        }
+    }
+
+    struct CancelDuringClientWsRead<R> {
+        inner: R,
+        cancellation: CancellationToken,
+        prior_error: Option<io::Error>,
+        triggered: bool,
+    }
+
+    impl<R: tokio::io::AsyncRead + Unpin + Send> NativeSocksRead for CancelDuringClientWsRead<R> {
+        async fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if !self.triggered {
+                self.triggered = true;
+                // The biased cancellation arm has already returned Pending in this poll.
+                // Cancelling here exercises a real WS poll observing cancellation inline.
+                let prior = self.prior_error.take();
+                self.cancellation.cancel();
+                if let Some(error) = prior {
+                    return Err(error);
+                }
+            }
+            self.inner.read(output).await
+        }
+    }
+
+    async fn run_client_ws_cancel_race_case(
+        prior_error: Option<io::Error>,
+        expected_error_kind: Option<io::ErrorKind>,
+    ) {
+        let cancellation = CancellationToken::new();
+        let (carrier, _peer) = tokio::io::duplex(64);
+        let owner = crate::ws_transport::WsStream::from_upgraded(
+            carrier,
+            crate::ws_transport::WsRole::Client,
+            crate::ws_transport::WsOptions {
+                host: "client-cancel.test".into(),
+                ..crate::ws_transport::WsOptions::default()
+            },
+            Vec::new(),
+            Vec::new(),
+            cancellation.clone(),
+        )
+        .unwrap();
+        let (facade, mut maintenance) = crate::ws_transport::shared_with_maintenance(owner);
+        let (ws_read, _ws_write) = tokio::io::split(facade);
+        let mut reader = CancelDuringClientWsRead {
+            inner: ws_read,
+            cancellation: cancellation.clone(),
+            prior_error,
+            triggered: false,
+        };
+        let mut writer = IdleWsWriter;
+        let (_app, mut frontend_read) = tokio::io::duplex(64);
+        let mut frontend_write = tokio::io::sink();
+        let mut report = TestReport::default();
+        let result = relay_streaming_directions_with_policy_dyn(
+            &mut frontend_read,
+            &mut frontend_write,
+            &mut reader,
+            &mut writer,
+            b"",
+            SocksRelayContext {
+                admitted_at: Instant::now(),
+                cancellation: &cancellation,
+                observer: &(),
+                policy: None,
+            },
+            &mut report,
+        )
+        .await;
+        assert!(cancellation.is_cancelled());
+        if let Some(kind) = expected_error_kind {
+            assert_eq!(
+                result,
+                Err(SocksSessionError::RelayIo {
+                    direction: crate::SocksRelayDirection::Downlink,
+                    operation: crate::SocksRelayOperation::Read,
+                    kind,
+                })
+            );
+            assert!(!report.cancellation_observed);
+        } else {
+            assert_eq!(result, Ok(TestEnd::Cancelled));
+            assert!(report.cancellation_observed);
+            let retirement = maintenance.join_retirement().await;
+            let failure = retirement.snapshot.first_failure.as_ref().unwrap();
+            assert_eq!(
+                failure.operation,
+                crate::ws_transport::WsFailureOperation::Cancelled
+            );
+            assert_eq!(
+                failure.error.source,
+                crate::ws_transport::WsRetirementErrorSource::Cancelled
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(
+        clippy::large_futures,
+        reason = "Keep the streaming relay future inline to test biased select poll ordering"
+    )]
+    async fn client_ws_cancel_inside_io_poll_preserves_cancelled_termination() {
+        run_client_ws_cancel_race_case(None, None).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(
+        clippy::large_futures,
+        reason = "Keep the streaming relay future inline to test biased select poll ordering"
+    )]
+    async fn client_ws_cancel_after_prior_error_or_untyped_text_keeps_relay_error() {
+        run_client_ws_cancel_race_case(
+            Some(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "original relay read failed before cancellation",
+            )),
+            Some(io::ErrorKind::ConnectionReset),
+        )
+        .await;
+        run_client_ws_cancel_race_case(
+            Some(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "WS connection cancelled",
+            )),
+            Some(io::ErrorKind::ConnectionAborted),
+        )
+        .await;
+    }
 }

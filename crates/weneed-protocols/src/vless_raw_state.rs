@@ -140,6 +140,13 @@ impl VlessRawFailure {
                 if let Some(failure) = source.downcast_ref::<Self>() {
                     return *failure;
                 }
+                if source.is::<crate::raw_server_async_session::RawAsyncServerCancelled>() {
+                    return Self::new(phase, VlessRawFailureKind::Cancelled);
+                }
+                #[cfg(feature = "transport-ws")]
+                if source.is::<crate::ws_transport::WsCancelled>() {
+                    return Self::new(phase, VlessRawFailureKind::Cancelled);
+                }
                 if let Some(error) = source.downcast_ref::<PlatformNetworkError>() {
                     return Self::new(phase, VlessRawFailureKind::Platform(*error));
                 }
@@ -558,6 +565,33 @@ mod protocol_display_tests {
         assert_eq!(
             recorded.to_string(),
             "anytls Connect: Platform(Connect { kind: NetworkUnreachable })"
+        );
+    }
+
+    #[cfg(feature = "transport-ws")]
+    #[test]
+    fn ws_cancelled_marker_maps_to_cancelled_for_io_and_tls_but_plain_text_stays_io() {
+        let typed = io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            crate::ws_transport::WsCancelled,
+        );
+        assert_eq!(
+            VlessRawFailure::io(VlessRawPhase::ResponseHeader, &typed).kind,
+            VlessRawFailureKind::Cancelled
+        );
+        assert_eq!(
+            VlessRawFailure::tls(VlessRawPhase::ResponseHeader, &typed).kind,
+            VlessRawFailureKind::Cancelled
+        );
+
+        let lookalike = io::Error::new(io::ErrorKind::ConnectionAborted, "WS connection cancelled");
+        assert_eq!(
+            VlessRawFailure::io(VlessRawPhase::ResponseHeader, &lookalike).kind,
+            VlessRawFailureKind::Io(io::ErrorKind::ConnectionAborted)
+        );
+        assert_eq!(
+            VlessRawFailure::tls(VlessRawPhase::ResponseHeader, &lookalike).kind,
+            VlessRawFailureKind::Io(io::ErrorKind::ConnectionAborted)
         );
     }
 }
