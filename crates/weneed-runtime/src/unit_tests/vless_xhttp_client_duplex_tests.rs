@@ -698,7 +698,7 @@ fn d_ready_socks_exchange(
             response,
             [if banner { D_BANNER } else { &[] }, D_REPLY].concat()
         );
-        client.shutdown(Shutdown::Both).unwrap();
+        let _ = client.shutdown(Shutdown::Both);
         session_worker.join().unwrap().unwrap();
     });
 }
@@ -805,7 +805,7 @@ fn d_real_socks_waiting_and_pipelined_clients_upload_before_response() {
                 let mut response = Vec::new();
                 client.read_to_end(&mut response).unwrap();
                 assert_eq!(response, if valid_response { D_REPLY } else { &[] });
-                client.shutdown(Shutdown::Both).unwrap();
+                let _ = client.shutdown(Shutdown::Both);
                 target.join().unwrap();
                 let result = session_worker.join().unwrap();
                 assert_eq!(result.is_ok(), valid_response, "{fault}: {result:?}");

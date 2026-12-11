@@ -16,6 +16,15 @@ use weneed_vless_wire::{
 use super::*;
 use crate::VisionStream;
 
+#[cfg(windows)]
+const TEST_CERT_FILE: &str = "C:/test/cert.pem";
+#[cfg(not(windows))]
+const TEST_CERT_FILE: &str = "/test/cert.pem";
+#[cfg(windows)]
+const TEST_KEY_FILE: &str = "C:/test/key.pem";
+#[cfg(not(windows))]
+const TEST_KEY_FILE: &str = "/test/key.pem";
+
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 const UUID_BYTES: [u8; 16] = [
     0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
@@ -65,7 +74,7 @@ fn parse_native_vless_inbound(settings: &serde_json::Value) -> CoreConfigPlan {
                 "security": {
                     "type": "tls",
                     "settings": {
-                        "certificates": [{"certFile": "C:/test/cert.pem", "keyFile": "C:/test/key.pem"}]
+                        "certificates": [{"certFile": TEST_CERT_FILE, "keyFile": TEST_KEY_FILE}]
                     }
                 }
             }],
@@ -303,7 +312,7 @@ fn inbound_registry_rejects_masked_uuid_collisions() {
                 "security": {
                     "type": "tls",
                     "settings": {
-                        "certificates": [{"certFile": "C:/test/cert.pem", "keyFile": "C:/test/key.pem"}]
+                        "certificates": [{"certFile": TEST_CERT_FILE, "keyFile": TEST_KEY_FILE}]
                     }
                 }
             }],

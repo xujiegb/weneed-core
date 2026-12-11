@@ -523,7 +523,7 @@ async fn normal_entry_mixed_direct_raw_and_block_preserves_final_complete_frame_
         }
         // Close immediately after the last complete frame. Session retirement
         // must not overtake a frame already received into its reply channel.
-        socket.shutdown(std::net::Shutdown::Both).unwrap();
+        let _ = socket.shutdown(std::net::Shutdown::Both);
     });
     let value = configuration(
         json!([

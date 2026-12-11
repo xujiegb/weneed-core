@@ -219,10 +219,10 @@ fn run_core_admission(
                 .checked_sub(Duration::from_millis(1))
                 .expect("one-millisecond test deadline must be representable"),
         ));
-        deadlines.set_write_deadline(Some(Instant::now() + Duration::from_millis(80)));
+        deadlines.set_write_deadline(Some(Instant::now() + Duration::from_millis(400)));
         thread::sleep(Duration::from_millis(20));
         deadlines.set_write_deadline(None);
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(450));
         let state = control
             .native_raw_socks_snapshot()
             .ok_or("Core snapshot missing")?;

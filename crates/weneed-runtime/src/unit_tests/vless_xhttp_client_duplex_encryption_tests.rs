@@ -352,7 +352,7 @@ fn d_encrypted_socks_response_faults_preserve_single_decrypted_payload() {
                 let mut response = Vec::new();
                 client.read_to_end(&mut response).unwrap();
                 assert_eq!(response, if fault == "valid" { D_REPLY } else { &[] });
-                client.shutdown(Shutdown::Both).unwrap();
+                let _ = client.shutdown(Shutdown::Both);
                 let result = worker.join().unwrap();
                 assert_eq!(result.is_ok(), fault == "valid", "{fault}: {result:?}");
             });

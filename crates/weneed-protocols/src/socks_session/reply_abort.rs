@@ -394,7 +394,7 @@ pub(super) fn write_initial_payload(
     if payload.is_empty() {
         return Ok(InitialPayloadControl::Complete);
     }
-    target.set_poll_interval(poll_interval).map_err(|error| {
+    if let Err(error) = target.set_poll_interval(poll_interval) {
         abort.record_io(
             SocksRelayIoStage::InitialTimeout,
             SocksRelayDirection::Uplink,
@@ -413,11 +413,14 @@ pub(super) fn write_initial_payload(
             &error,
             cancellation,
         );
-        SocksSessionError::InitialPayloadTimeoutControl {
+        if cancellation.is_cancelled() {
+            return Ok(InitialPayloadControl::Cancelled);
+        }
+        return Err(SocksSessionError::InitialPayloadTimeoutControl {
             committed: 0,
             kind: error.kind(),
-        }
-    })?;
+        });
+    }
     write_initial_payload_bytes(target, payload, cancellation, abort, committed)
 }
 

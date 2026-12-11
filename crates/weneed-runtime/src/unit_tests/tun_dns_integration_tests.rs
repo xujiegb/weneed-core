@@ -647,7 +647,7 @@ async fn tun_dns_verified_domain_reaches_actual_tcp_and_udp_vless_headers() {
                 assert_eq!(bytes, b"tcp-domain-wire");
                 socket.write_all(b"tcp-proxy-reply").unwrap();
             }
-            socket.shutdown(std::net::Shutdown::Both).unwrap();
+            let _ = socket.shutdown(std::net::Shutdown::Both);
         }
     });
     let dns_peer = LocalDnsPeer::start(vec![

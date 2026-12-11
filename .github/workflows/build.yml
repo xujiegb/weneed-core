@@ -304,8 +304,9 @@ jobs:
             gcc_archive=$(find "$sysroot/usr/lib/gcc/$ALPINE_TARGET" -name libgcc.a -print | head -n 1)
             test -n "$gcc_archive"
             gcc_dir=$(dirname "$gcc_archive")
+            cmake_proc=${ALPINE_TARGET%%-*}
             case "$ARCH" in
-              x86) arch_flags='-march=pentium4' ;;
+              x86) arch_flags='-march=pentium4'; cmake_proc='i686' ;;
               armv7) arch_flags='-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -mthumb' ;;
               riscv64) arch_flags='-march=rv64gc -mabi=lp64d' ;;
               *) arch_flags='' ;;
@@ -327,7 +328,7 @@ jobs:
             export CMAKE_TOOLCHAIN_FILE=/opt/cross/toolchain.cmake
             cat > "$CMAKE_TOOLCHAIN_FILE" <<CMAKE
           set(CMAKE_SYSTEM_NAME Linux)
-          set(CMAKE_SYSTEM_PROCESSOR ${ALPINE_TARGET%%-*})
+          set(CMAKE_SYSTEM_PROCESSOR $cmake_proc)
           set(CMAKE_SYSROOT "$sysroot")
           set(CMAKE_C_COMPILER /opt/cross/bin/clang)
           set(CMAKE_CXX_COMPILER /opt/cross/bin/clang++)

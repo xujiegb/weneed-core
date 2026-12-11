@@ -1106,7 +1106,11 @@ mod platform {
             let Some(bytes) = recv_buf.get(..bytes_len) else {
                 continue;
             };
-            let icmp_slice = if !is_v6 && is_raw {
+            let strip_ipv4_header = !is_v6
+                && (is_raw
+                    || (cfg!(any(target_os = "macos", target_os = "ios"))
+                        && bytes.first().is_some_and(|&first| (first >> 4) == 4)));
+            let icmp_slice = if strip_ipv4_header {
                 let Some(&first) = bytes.first() else {
                     continue;
                 };

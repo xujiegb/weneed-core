@@ -971,6 +971,7 @@ impl ConfiguredNetworkOwner {
             || Err(ConfiguredNetworkOwnerFailure::OwnerPanicked),
             |join| {
                 join.join()
+                    .map(|_| self.control.shared.counters.snapshot())
                     .map_err(|_| ConfiguredNetworkOwnerFailure::OwnerPanicked)
             },
         );

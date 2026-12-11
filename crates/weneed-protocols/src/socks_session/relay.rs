@@ -520,6 +520,9 @@ pub(super) fn relay_direction(
             &error,
             cancellation,
         );
+        if let Some(outcome) = relay_direction_control(direction, cancellation, abort) {
+            return outcome;
+        }
         return RelayDirectionOutcome::Failed(SocksSessionError::RelayIo {
             direction,
             operation: SocksRelayOperation::SetTimeout,
@@ -545,6 +548,9 @@ pub(super) fn relay_direction(
             &error,
             cancellation,
         );
+        if let Some(outcome) = relay_direction_control(direction, cancellation, abort) {
+            return outcome;
+        }
         return RelayDirectionOutcome::Failed(SocksSessionError::RelayIo {
             direction,
             operation: SocksRelayOperation::SetTimeout,

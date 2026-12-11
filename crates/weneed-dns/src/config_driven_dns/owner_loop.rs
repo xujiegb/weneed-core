@@ -323,6 +323,19 @@ fn record_native_lookup_side_effects(
     }
 }
 
+struct AbortedNativeLookupGuard {
+    state: Arc<RequestState>,
+    shared: Arc<SharedOwner>,
+}
+
+impl Drop for AbortedNativeLookupGuard {
+    fn drop(&mut self) {
+        if self.shared.is_cancelled() && self.state.abandon() {
+            saturating_increment(&self.shared.counters.cancelled);
+        }
+    }
+}
+
 fn spawn_native_lookup_task(
     owner: &OwnerState,
     shared: &Arc<SharedOwner>,
@@ -368,6 +381,10 @@ fn spawn_native_lookup_task(
         },
     );
     lookups.spawn(async move {
+        let abort_guard = AbortedNativeLookupGuard {
+            state: Arc::clone(&state),
+            shared: Arc::clone(&shared_for_leaf),
+        };
         let (mut outcome, failure, request_stop) = match (&state.context, stop) {
             (Some(context), Some(stop)) => {
                 let (outcome, failure, stop) = monitor_request(context, shutdown, stop, work).await;
@@ -395,6 +412,7 @@ fn spawn_native_lookup_task(
             state,
             response,
             request_stop,
+            _abort_guard: abort_guard,
         }
     });
 }
@@ -649,11 +667,18 @@ pub(super) struct CompletedNativeLookup {
     pub(super) state: Arc<RequestState>,
     pub(super) response: LookupResponse,
     pub(super) request_stop: Option<watch::Sender<bool>>,
+    _abort_guard: AbortedNativeLookupGuard,
 }
 
 impl CompletedNativeLookup {
     pub(super) async fn publish(self, owner: &mut OwnerState, shared: &SharedOwner) {
-        let Self { outcome, state, response, request_stop: _request_stop } = self;
+        let Self {
+            outcome,
+            state,
+            response,
+            request_stop: _request_stop,
+            _abort_guard,
+        } = self;
         owner.publish_lookup(shared, &state, &response, outcome).await;
     }
 }
