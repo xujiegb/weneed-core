@@ -1,0 +1,220 @@
+name: Debug TLS path and DNS cancellation
+
+on:
+  push:
+    branches: [debug/tls-path-dns-cancel]
+    paths: [.github/workflows/debug-tls-dns.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  RUST_BACKTRACE: full
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+  XHTTP_FEATURES: transport-ws,transport-httpupgrade,transport-grpc,transport-mkcp,transport-quic,transport-xhttp-h3
+  DNS_FEATURES: tun-tcp,transport-quic,transport-xhttp-h3
+
+jobs:
+  tls-linux:
+    name: TLS path / Debian 13 GNU / baseline and candidate
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 75
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake ninja-build clang llvm pkg-config perl python3 binutils bindgen libclang-dev
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Show path semantics and reproduce
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          rustc -vV
+          printf '%s\n' 'fn main() { for p in ["C:/test/cert.pem", "/test/cert.pem"] { println!("{p}: absolute={}", std::path::Path::new(p).is_absolute()); } }' > /tmp/path-probe.rs
+          rustc /tmp/path-probe.rs -o /tmp/path-probe
+          /tmp/path-probe
+          cargo test --locked -p weneed-xhttp --lib --features "$XHTTP_FEATURES" vless::tests:: -- --list
+          set +e
+          cargo test --locked -p weneed-xhttp --lib --features "$XHTTP_FEATURES" vless::tests:: -- --nocapture > tls-baseline.log 2>&1
+          rc=$?
+          cat tls-baseline.log
+          echo "Baseline exit: $rc"
+          if [ "$rc" -ne 0 ]; then
+            grep -q 'relative TLS material path requires a configuration directory' tls-baseline.log || exit "$rc"
+          fi
+      - name: Test candidate in runner only
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/weneed-xhttp/src/unit_tests/inline/vless_tests.rs")
+          s = p.read_text()
+          start = "fn parse_native_vless_inbound(settings: &serde_json::Value) -> CoreConfigPlan {"
+          old = '"certificates": [{"certFile": "C:/test/cert.pem", "keyFile": "C:/test/key.pem"}]'
+          assert s.count(start) == 1 and s.count(old) == 1
+          s = s.replace(start, start + '\n    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));')
+          s = s.replace(old, '"certificates": [{"certFile": directory.join("cert.pem"), "keyFile": directory.join("key.pem")}]')
+          p.write_text(s)
+          PY
+          git diff -- crates/weneed-xhttp/src/unit_tests/inline/vless_tests.rs
+          set -o pipefail
+          cargo test --locked -p weneed-xhttp --lib --features "$XHTTP_FEATURES" vless::tests:: -- --nocapture 2>&1 | tee tls-candidate.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tls-linux-logs
+          path: tls-*.log
+
+  tls-windows:
+    name: TLS path / Windows x64 / control
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            'C:\Program Files\NASM' >> $env:GITHUB_PATH
+          }
+      - name: Verify original fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git rev-parse HEAD
+          rustc -vV
+          'fn main() { for p in ["C:/test/cert.pem", "/test/cert.pem"] { println!("{p}: absolute={}", std::path::Path::new(p).is_absolute()); } }' | Set-Content path-probe.rs
+          rustc path-probe.rs -o path-probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\path-probe.exe
+          cargo test --locked -p weneed-xhttp --lib --features $env:XHTTP_FEATURES vless::tests:: -- --nocapture
+          exit $LASTEXITCODE
+
+  dns-linux:
+    name: DNS cancellation / Debian 13 GNU / control
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 90
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake ninja-build clang llvm pkg-config perl python3 binutils bindgen libclang-dev
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Repeat cancellation tests and full DNS crate
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          rustc -vV
+          cargo test --locked -p weneed-dns --lib --features "$DNS_FEATURES" --no-run
+          failed=0
+          for i in $(seq 1 10); do
+            for test in cancellation_interrupts_silent_tcp_fallback_without_cache_publication cancelling_after_one_family_answer_drops_unpublished_cache_action; do
+              echo "=== isolated repetition $i: $test ==="
+              if cargo test --locked -p weneed-dns --lib --features "$DNS_FEATURES" "config_driven_dns::tests::$test" -- --exact --nocapture > "dns-$i-$test.log" 2>&1; then
+                grep -q '1 passed' "dns-$i-$test.log" || failed=1
+              else
+                failed=1
+              fi
+              cat "dns-$i-$test.log"
+            done
+          done
+          for i in $(seq 1 3); do
+            echo "=== full DNS repetition $i ==="
+            cargo test --locked -p weneed-dns --lib --features "$DNS_FEATURES" > "dns-full-$i.log" 2>&1 || failed=1
+            cat "dns-full-$i.log"
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: dns-linux-logs
+          path: dns-*.log
+
+  dns-freebsd:
+    name: DNS cancellation / FreeBSD 15.1 AMD64 / repeated
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          arch: x86_64
+          release: '15.1'
+          usesh: true
+          sync: scp
+          mem: 12288
+          cpu: 3
+          envs: RUST_VERSION RUST_BACKTRACE CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG CARGO_TERM_COLOR DNS_FEATURES
+          prepare: pkg install -y curl cmake ninja pkgconf python3 git perl5
+          run: |
+            set -eu
+            uname -a
+            git rev-parse HEAD
+            fetch -qo /tmp/rustup.sh https://sh.rustup.rs
+            sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION"
+            . "$HOME/.cargo/env"
+            if ! pkg install -y rust-bindgen-cli; then
+              pkg install -y llvm
+              cargo install --locked --version 0.73.2 bindgen-cli
+            fi
+            if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2[[:space:]]'; then
+              ifconfig lo0 inet 127.0.0.2/32 alias
+            fi
+            rustc -vV
+            ifconfig lo0
+            cargo test --locked -p weneed-dns --lib --features "$DNS_FEATURES" --no-run
+            failed=0
+            for i in $(seq 1 20); do
+              for test in cancellation_interrupts_silent_tcp_fallback_without_cache_publication cancelling_after_one_family_answer_drops_unpublished_cache_action; do
+                echo "=== isolated repetition $i: $test ==="
+                if cargo test --locked -p weneed-dns --lib --features "$DNS_FEATURES" "config_driven_dns::tests::$test" -- --exact --nocapture > "dns-$i-$test.log" 2>&1; then
+                  grep -q '1 passed' "dns-$i-$test.log" || failed=1
+                else
+                  failed=1
+                fi
+                cat "dns-$i-$test.log"
+              done
+            done
+            for threads in 1 3; do
+              for i in $(seq 1 5); do
+                echo "=== full DNS repetition $i / threads=$threads ==="
+                cargo test --locked -p weneed-dns --lib --features "$DNS_FEATURES" -- --test-threads="$threads" > "dns-full-$threads-$i.log" 2>&1 || failed=1
+                cat "dns-full-$threads-$i.log"
+              done
+            done
+            exit "$failed"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: dns-freebsd-logs
+          path: dns-*.log
+          if-no-files-found: warn
