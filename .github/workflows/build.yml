@@ -213,8 +213,9 @@ jobs:
           CMAKE
             printf 'int main(void) { return 0; }\n' | "$TRIPLE-gcc" -x c - -o /tmp/link-test
             readelf -h /tmp/link-test | grep -iE "Machine:.*$MACHINE"
-          else
-            cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+          fi
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+          if [[ -z $TRIPLE ]]; then
             cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
             if [[ $FULL_TESTS == true ]]; then
               cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
@@ -278,14 +279,9 @@ jobs:
           bindgen --version
           host=$(rustc -vV | sed -n 's/^host: //p')
           rustc --print target-list | grep -Fx "$ALPINE_TARGET"
+          apk add --no-cache "rust-clippy~$RUST_VERSION"
           if [ "$host" = "$ALPINE_TARGET" ]; then
             test "$(apk --print-arch)" = "$ARCH"
-            apk add --no-cache "rust-clippy~$RUST_VERSION"
-            cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET" -- -D warnings
-            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$ALPINE_TARGET"
-            if [ "$FULL_TESTS" = true ]; then
-              cargo test --locked -p weneed-runtime --tests --features production --target "$ALPINE_TARGET"
-            fi
           else
             apk add --no-cache lld alpine-keys
             sysroot=/opt/alpine-target
@@ -343,6 +339,13 @@ jobs:
           set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
           set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
           CMAKE
+          fi
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET" -- -D warnings
+          if [ "$host" = "$ALPINE_TARGET" ]; then
+            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$ALPINE_TARGET"
+            if [ "$FULL_TESTS" = true ]; then
+              cargo test --locked -p weneed-runtime --tests --features production --target "$ALPINE_TARGET"
+            fi
           fi
           cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET"
           binary="target/$ALPINE_TARGET/release/weneed-core"
