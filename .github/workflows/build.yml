@@ -366,7 +366,7 @@ jobs:
 
   freebsd:
     name: FreeBSD ${{ matrix.release }} / ${{ matrix.target }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -387,6 +387,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Enable amd64v3 packages for QEMU
+        shell: bash
+        run: |
+          echo 'APT::Architecture-Variants "amd64v3";' | sudo tee /etc/apt/apt.conf.d/99enable-amd64v3
+          sudo apt-get update
+          sudo apt-get install -y --reinstall qemu-system-x86 qemu-utils
       - uses: vmactions/freebsd-vm@v1
         with:
           arch: x86_64
@@ -416,7 +422,6 @@ jobs:
               rustup component add rust-src
               build_std=true
             fi
-
             if [ "$TARGET" != "$host" ]; then
               sdk=$(mktemp -d)
               sysroot="$sdk/sysroot"
@@ -471,7 +476,6 @@ jobs:
                 fi
               done
             fi
-
             # Preserve the workspace's panic=unwind profile on every target.
             set --
             if [ "$build_std" = true ]; then
