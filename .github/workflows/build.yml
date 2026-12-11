@@ -240,76 +240,107 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubuntu-24.04, platform: amd64, arch: x86_64, target: x86_64-unknown-linux-musl, machine: X86-64}
-          - {runner: ubuntu-24.04-arm, platform: arm64, arch: aarch64, target: aarch64-unknown-linux-musl, machine: AArch64}
-          - {runner: ubuntu-24.04, platform: '386', arch: x86, target: i686-unknown-linux-musl, machine: '80386', emulated: true}
-          - {runner: ubuntu-24.04-arm, platform: arm/v7, arch: armv7, target: armv7-unknown-linux-musleabihf, machine: ARM, emulated: true}
-          - {runner: ubuntu-24.04, platform: ppc64le, arch: ppc64le, target: powerpc64le-unknown-linux-musl, machine: PowerPC64, emulated: true}
-          - {runner: ubuntu-24.04, platform: riscv64, arch: riscv64, target: riscv64gc-unknown-linux-musl, machine: RISC-V, emulated: true}
-          - {runner: ubuntu-24.04, platform: loong64, arch: loongarch64, target: loongarch64-unknown-linux-musl, machine: LoongArch, emulated: true}
-          - {runner: ubuntu-24.04, platform: s390x, arch: s390x, target: s390x-unknown-linux-musl, machine: 'S/390', emulated: true}
+          - {runner: ubuntu-24.04, arch: x86_64, target: x86_64-unknown-linux-musl, alpine: x86_64-alpine-linux-musl, machine: X86-64}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, target: aarch64-unknown-linux-musl, alpine: aarch64-alpine-linux-musl, machine: AArch64}
+          - {runner: ubuntu-24.04, arch: x86, target: i686-unknown-linux-musl, alpine: i586-alpine-linux-musl, machine: '80386'}
+          - {runner: ubuntu-24.04-arm, arch: armv7, target: armv7-unknown-linux-musleabihf, alpine: armv7-alpine-linux-musleabihf, machine: ARM}
+          - {runner: ubuntu-24.04, arch: ppc64le, target: powerpc64le-unknown-linux-musl, alpine: powerpc64le-alpine-linux-musl, machine: PowerPC64}
+          - {runner: ubuntu-24.04, arch: riscv64, target: riscv64gc-unknown-linux-musl, alpine: riscv64-alpine-linux-musl, machine: RISC-V}
+          - {runner: ubuntu-24.04, arch: loongarch64, target: loongarch64-unknown-linux-musl, alpine: loongarch64-alpine-linux-musl, machine: LoongArch}
+          - {runner: ubuntu-24.04, arch: s390x, target: s390x-unknown-linux-musl, alpine: s390x-alpine-linux-musl, machine: 'S/390'}
     env:
       TARGET: ${{ matrix.target }}
-      PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
+      ALPINE_TARGET: ${{ matrix.alpine }}
       MACHINE: ${{ matrix.machine }}
-      EMULATED: ${{ matrix.emulated && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@v4
-        if: matrix.emulated
-        with:
-          platforms: all
-      - name: Import Alpine LoongArch64
-        if: matrix.arch == 'loongarch64'
+      - name: Build in Alpine 3.25 (native or cross)
         shell: bash
         run: |
-          cd "$RUNNER_TEMP"
-          base=https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/loongarch64
-          archive=alpine-minirootfs-3.25.0-loongarch64.tar.gz
-          curl -fsSL --retry 3 "$base/$archive" -o "$archive"
-          curl -fsSL --retry 3 "$base/$archive.sha256" -o "$archive.sha256"
-          sha256sum -c "$archive.sha256"
-          docker import --platform linux/loong64 "$archive" alpine:3.25-loong64
-      - name: Build in Alpine 3.25
-        shell: bash
-        run: |
-          image=alpine:3.25
-          if [[ $ARCH == loongarch64 ]]; then image=alpine:3.25-loong64; fi
-          docker run --rm -i --platform "linux/$PLATFORM" \
-            -v "$PWD:/src" -w /src \
-            -e RUST_VERSION -e TARGET -e ARCH -e MACHINE -e EMULATED \
+          docker run --rm -i -v "$PWD:/src" -w /src \
+            -e RUST_VERSION -e TARGET -e ARCH -e ALPINE_TARGET -e MACHINE \
             -e FULL_TESTS -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
             -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR \
-            "$image" sh -se <<'BUILD'
+            alpine:3.25 sh -se <<'BUILD'
           apk add --no-cache "rust~$RUST_VERSION" "cargo~$RUST_VERSION" \
             build-base cmake ninja clang clang-dev llvm pkgconf perl python3 binutils linux-headers tar
-          test "$(apk --print-arch)" = "$ARCH"
           test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
+          test "$(getconf LONG_BIT)" = 64
           if ! apk add --no-cache rust-bindgen; then
             cargo install --locked --version 0.73.2 bindgen-cli
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
           bindgen --version
-          # Alpine ships its own host target and standard library, including s390x.
           host=$(rustc -vV | sed -n 's/^host: //p')
-          if [ "$EMULATED" = false ]; then
+          rustc --print target-list | grep -Fx "$ALPINE_TARGET"
+          if [ "$host" = "$ALPINE_TARGET" ]; then
+            test "$(apk --print-arch)" = "$ARCH"
             apk add --no-cache "rust-clippy~$RUST_VERSION"
-            cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$host" -- -D warnings
-            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$host"
+            cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET" -- -D warnings
+            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$ALPINE_TARGET"
             if [ "$FULL_TESTS" = true ]; then
-              cargo test --locked -p weneed-runtime --tests --features production --target "$host"
+              cargo test --locked -p weneed-runtime --tests --features production --target "$ALPINE_TARGET"
             fi
+          else
+            apk add --no-cache lld
+            sysroot=/opt/alpine-target
+            mkdir -p "$sysroot/etc/apk" /opt/cross/bin
+            cp -a /etc/apk/keys /etc/apk/repositories "$sysroot/etc/apk/"
+            apk --root "$sysroot" --arch "$ARCH" --no-scripts add --initdb --no-cache \
+              "rust~$RUST_VERSION" gcc g++ musl-dev linux-headers libatomic
+            test "$(apk info -v rust)" = "$(apk --root "$sysroot" info -v rust)"
+            target_libdir=$(rustc --print target-libdir --target "$ALPINE_TARGET")
+            mkdir -p "$target_libdir"
+            cp -a "$sysroot/usr/lib/rustlib/$ALPINE_TARGET/lib/." "$target_libdir/"
+            gcc_archive=$(find "$sysroot/usr/lib/gcc/$ALPINE_TARGET" -name libgcc.a -type f -print -quit)
+            test -n "$gcc_archive"
+            gcc_dir=$(dirname "$gcc_archive")
+            case "$ARCH" in
+              x86) arch_flags='-march=pentium4' ;;
+              armv7) arch_flags='-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -mthumb' ;;
+              riscv64) arch_flags='-march=rv64gc -mabi=lp64d' ;;
+              *) arch_flags='' ;;
+            esac
+            for driver in clang clang++; do
+              printf '#!/bin/sh\nexec /usr/bin/%s --target=%s --sysroot=%s --gcc-install-dir=%s --rtlib=libgcc -fuse-ld=lld -Qunused-arguments %s -L%s/lib -L%s/usr/lib "$@"\n' \
+                "$driver" "$ALPINE_TARGET" "$sysroot" "$gcc_dir" "$arch_flags" "$sysroot" "$sysroot" > "/opt/cross/bin/$driver"
+              chmod +x "/opt/cross/bin/$driver"
+            done
+            key=$(echo "$ALPINE_TARGET" | tr '-' '_')
+            upper=$(echo "$key" | tr '[:lower:]' '[:upper:]')
+            export "CC_$key=/opt/cross/bin/clang" "CXX_$key=/opt/cross/bin/clang++" \
+              "AR_$key=$(command -v llvm-ar)" "RANLIB_$key=$(command -v llvm-ranlib)" \
+              "CARGO_TARGET_${upper}_LINKER=/opt/cross/bin/clang" \
+              "BINDGEN_EXTRA_CLANG_ARGS_$key=--target=$ALPINE_TARGET --sysroot=$sysroot $arch_flags" \
+              "PKG_CONFIG_SYSROOT_DIR_$key=$sysroot" \
+              "PKG_CONFIG_LIBDIR_$key=$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig" \
+              "PKG_CONFIG_ALLOW_CROSS_$key=1"
+            export CMAKE_TOOLCHAIN_FILE=/opt/cross/toolchain.cmake
+            cat > "$CMAKE_TOOLCHAIN_FILE" <<CMAKE
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR ${ALPINE_TARGET%%-*})
+          set(CMAKE_SYSROOT "$sysroot")
+          set(CMAKE_C_COMPILER /opt/cross/bin/clang)
+          set(CMAKE_CXX_COMPILER /opt/cross/bin/clang++)
+          set(CMAKE_AR $(command -v llvm-ar))
+          set(CMAKE_RANLIB $(command -v llvm-ranlib))
+          set(CMAKE_FIND_ROOT_PATH "$sysroot")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          CMAKE
           fi
-          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$host"
-          binary="target/$host/release/weneed-core"
+          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET"
+          binary="target/$ALPINE_TARGET/release/weneed-core"
           readelf -h "$binary" | grep -iE "Machine:.*$MACHINE"
           if [ "$ARCH" = armv7 ]; then
             readelf -h "$binary" | grep -i 'hard-float ABI'
           fi
-          "$binary" --version
+          if [ "$host" = "$ALPINE_TARGET" ]; then "$binary" --version; fi
           tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C /src LICENSE THIRD_PARTY_LICENSES
           BUILD
       - uses: actions/upload-artifact@v7
