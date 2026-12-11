@@ -1915,11 +1915,14 @@ fn streaming_command_admission_cancel_deadline_and_closed_never_enqueue() {
                             )
                             .map(|_| ())
                         };
-                        let _ = done_tx.send(result);
+                        let _ = done_tx.send((result, Instant::now()));
                     });
                     let started = start_rx.recv_timeout(Duration::from_secs(1)).is_ok();
-                    let initial = done_rx.recv_timeout(Duration::from_millis(30));
-                    let pending = matches!(&initial, Err(std_mpsc::RecvTimeoutError::Timeout));
+                    let initial = (cause != "deadline")
+                        .then(|| done_rx.recv_timeout(Duration::from_millis(30)));
+                    let pending = initial
+                        .as_ref()
+                        .map(|result| matches!(result, Err(std_mpsc::RecvTimeoutError::Timeout)));
                     match cause {
                         "parent-cancel" => cancellation.cancel(),
                         "request-cancel" => request_cancellation.cancel(),
@@ -1931,9 +1934,13 @@ fn streaming_command_admission_cancel_deadline_and_closed_never_enqueue() {
                         // Cancellation and capacity are both ready; no send may win.
                         drop(held.pop());
                     }
-                    let outcome =
-                        initial.or_else(|_| done_rx.recv_timeout(Duration::from_secs(3)));
-                    let expired = Instant::now() >= outer;
+                    let completion = match initial {
+                        Some(Ok(completion)) => Ok(completion),
+                        _ => done_rx.recv_timeout(Duration::from_secs(3)),
+                    };
+                    let expired =
+                        matches!(&completion, Ok((_, finished_at)) if *finished_at >= outer);
+                    let outcome = completion.map(|(result, _)| result);
                     drop(held);
                     let queued = receiver
                         .as_mut()
@@ -1951,13 +1958,15 @@ fn streaming_command_admission_cancel_deadline_and_closed_never_enqueue() {
                 PacketPreflightFailure::Unavailable
             };
             eprintln!(
-                "H2_STREAMING_COMMAND_ADMISSION_REJECT upload={upload} cause={cause} slots=64 initial_pending={pending} outcome={outcome:?} queued={queued} joined={joined}"
+                "H2_STREAMING_COMMAND_ADMISSION_REJECT upload={upload} cause={cause} slots=64 initial_pending={pending:?} outcome={outcome:?} queued={queued} joined={joined}"
             );
-            assert!(started && pending && joined);
+            assert!(started && joined);
             assert_eq!(outcome, Ok(Err(expected)));
             assert_eq!(queued, 0);
             if cause == "deadline" {
                 assert!(expired);
+            } else {
+                assert_eq!(pending, Some(true));
             }
         }
     }
